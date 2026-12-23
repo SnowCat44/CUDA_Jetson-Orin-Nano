@@ -15,37 +15,37 @@
 
 // Context for incremental API
 typedef struct {
-    uint64_t *ctx;
+    uint64_t ctx[26]; // GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언
 } shake128incctx;
 
 // Context for non-incremental API
 typedef struct {
-    uint64_t *ctx;
+    uint64_t ctx[26]; // GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언
 } shake128ctx;
 
 // Context for incremental API
 typedef struct {
-    uint64_t *ctx;
+    uint64_t ctx[26]; // GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언
 } shake256incctx;
 
 // Context for non-incremental API
 typedef struct {
-    uint64_t *ctx;
+    uint64_t ctx[26]; // GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언
 } shake256ctx;
 
 // Context for incremental API
 typedef struct {
-    uint64_t *ctx;
+    uint64_t ctx[26]; // GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언
 } sha3_256incctx;
 
 // Context for incremental API
 typedef struct {
-    uint64_t *ctx;
+    uint64_t ctx[26]; // GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언
 } sha3_384incctx;
 
 // Context for incremental API
 typedef struct {
-    uint64_t *ctx;
+    uint64_t ctx[26]; // GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언
 } sha3_512incctx;
 
 /* Initialize the state and absorb the provided input.

@@ -1,5 +1,5 @@
 #include "params.h"
-#include "rounding.h"
+#include "rounding.cuh"
 #include <stdint.h>
 
 /*************************************************

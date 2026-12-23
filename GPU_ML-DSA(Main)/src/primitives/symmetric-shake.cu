@@ -1,6 +1,6 @@
-#include "fips202.h"
+#include "fips202.cuh"
 #include "params.h"
-#include "symmetric.h"
+#include "symmetric.cuh"
 #include <stdint.h>
 
 __device__ void PQCLEAN_MLDSA87_CLEAN_dilithium_shake128_stream_init(shake128incctx *state, const uint8_t seed[SEEDBYTES], uint16_t nonce) {

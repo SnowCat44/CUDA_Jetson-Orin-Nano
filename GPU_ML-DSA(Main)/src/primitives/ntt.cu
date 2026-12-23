@@ -1,6 +1,6 @@
-#include "ntt.h"
+#include "ntt.cuh"
 #include "params.h"
-#include "reduce.h"
+#include "reduce.cuh"
 #include <stdint.h>
 
 __device__ static const int32_t zetas[N] = {

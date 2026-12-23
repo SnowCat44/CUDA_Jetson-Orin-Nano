@@ -1,11 +1,11 @@
 #ifndef PQCLEAN_MLDSA87_CLEAN_POLYVEC_H
 #define PQCLEAN_MLDSA87_CLEAN_POLYVEC_H
 #include "params.h"
-#include "poly.h"
+#include "poly.cuh"
 #include <stdint.h>
 
 /* Vectors of polynomials of length L */
-__device__ typedef struct {
+typedef struct {
     poly vec[L];
 } polyvecl;
 
@@ -30,7 +30,7 @@ __device__ int PQCLEAN_MLDSA87_CLEAN_polyvecl_chknorm(const polyvecl *v, int32_t
 
 
 /* Vectors of polynomials of length K */
-__device__ typedef struct {
+typedef struct {
     poly vec[K];
 } polyveck;
 

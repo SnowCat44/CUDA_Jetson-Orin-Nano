@@ -4,31 +4,40 @@
 #include "poly.cuh"
 #include "polyvec.cuh"
 // #include "randombytes.h"
-#include "sign.cuh"
 #include "symmetric.cuh"
 #include <stdint.h>
 
-__global__ void keygen_kernel(const uint8_t *seed, uint8_t *pk, uint8_t *sk)
+__global__ void keygen_kernel(const uint8_t *seed, uint8_t *pk, uint8_t *sk, polyvecl *mat)
 {
-    uint8_t seedbuf[2 * SEEDBYTES + CRHBYTES];
+    const unsigned int t = threadIdx.x;
+
+    __shared__ uint8_t seedbuf[2 * SEEDBYTES + CRHBYTES];
     uint8_t tr[TRBYTES];
     const uint8_t *rho, *rhoprime, *key;
-    polyvecl mat[K];
     polyvecl s1, s1hat;
     polyveck s2, t1, t0;
 
     /* randombytes(seedbuf, SEEDBYTES); 대체 - 입력 시드 사용 */
     for (int i = 0; i < SEEDBYTES; ++i) { seedbuf[i] = seed[i]; }
-    seedbuf[SEEDBYTES + 0] = K;
-    seedbuf[SEEDBYTES + 1] = L;
-    shake256(seedbuf, 2 * SEEDBYTES + CRHBYTES, seedbuf, SEEDBYTES + 2);
+    if (t == 0) {
+        for (int i = 0; i < SEEDBYTES; ++i) { seedbuf[i] = seed[i]; }
+        seedbuf[SEEDBYTES + 0] = K;
+        seedbuf[SEEDBYTES + 1] = L;
+        shake256(seedbuf, 2 * SEEDBYTES + CRHBYTES, seedbuf, SEEDBYTES + 2);
+    }
+    __syncthreads(); // 0번 thread가 rho를 다 만들 때까지 대기
     rho = seedbuf;
     rhoprime = rho + SEEDBYTES;
     key = rhoprime + CRHBYTES;
 
-    //expand_a 
+    //expand_a
     /* Expand matrix */
-    PQCLEAN_MLDSA87_CLEAN_polyvec_matrix_expand(mat, rho);
+    if (t < K * L) {
+        const unsigned int r = t / L, c = t % L;
+        PQCLEAN_MLDSA87_CLEAN_poly_uniform(&mat[r].vec[c], rho, (uint16_t)((r << 8) + c));
+    }
+    __syncthreads();
+    if (t != 0) { return; } // 0번 thread를 제외한 나머지 thread는 종료
 
     //expand s 
     /* Sample short vectors s1 and s2 */

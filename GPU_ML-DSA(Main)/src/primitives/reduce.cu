@@ -1,5 +1,5 @@
 #include "params.h"
-#include "reduce.h"
+#include "reduce.cuh"
 #include <stdint.h>
 
 /*************************************************

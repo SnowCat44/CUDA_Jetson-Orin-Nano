@@ -1,6 +1,6 @@
 #ifndef PQCLEAN_MLDSA87_CLEAN_SYMMETRIC_H
 #define PQCLEAN_MLDSA87_CLEAN_SYMMETRIC_H
-#include "fips202.h"
+#include "fips202.cuh"
 #include "params.h"
 #include <stdint.h>
 

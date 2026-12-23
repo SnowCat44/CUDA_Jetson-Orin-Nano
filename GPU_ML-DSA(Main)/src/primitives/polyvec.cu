@@ -1,6 +1,6 @@
 #include "params.h"
-#include "poly.h"
-#include "polyvec.h"
+#include "poly.cuh"
+#include "polyvec.cuh"
 #include <stdint.h>
 
 /*************************************************

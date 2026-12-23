@@ -48,6 +48,5 @@ __device__ void PQCLEAN_MLDSA87_CLEAN_polyz_pack(uint8_t *r, const poly *a);
 __device__ void PQCLEAN_MLDSA87_CLEAN_polyz_unpack(poly *r, const uint8_t *a);
 
 __device__ void PQCLEAN_MLDSA87_CLEAN_polyw1_pack(uint8_t *r, const poly *a);
-__device__ void PQCLEAN_MLDSA87_CLEAN_polyw1_unpack(poly *r, const uint8_t *a);
 
 #endif

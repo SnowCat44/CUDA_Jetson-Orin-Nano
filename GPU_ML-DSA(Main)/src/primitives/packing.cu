@@ -1,7 +1,7 @@
-#include "packing.h"
+#include "packing.cuh"
 #include "params.h"
-#include "poly.h"
-#include "polyvec.h"
+#include "poly.cuh"
+#include "polyvec.cuh"
 
 
 /*************************************************

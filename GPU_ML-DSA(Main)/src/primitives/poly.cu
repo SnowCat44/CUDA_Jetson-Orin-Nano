@@ -1,9 +1,9 @@
-#include "ntt.h"
+#include "ntt.cuh"
 #include "params.h"
-#include "poly.h"
-#include "reduce.h"
-#include "rounding.h"
-#include "symmetric.h"
+#include "poly.cuh"
+#include "reduce.cuh"
+#include "rounding.cuh"
+#include "symmetric.cuh"
 #include <stdint.h>
 
 #define DBENCH_START()

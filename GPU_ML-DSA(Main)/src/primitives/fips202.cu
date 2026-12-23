@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "fips202.h"
+#include "fips202.cuh"
 
 #define NROUNDS 24
 #define ROL(a, offset) (((a) << (offset)) ^ ((a) >> (64 - (offset))))
@@ -522,11 +522,8 @@ __device__ static void keccak_inc_squeeze(uint8_t *h, size_t outlen,
     }
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake128_inc_init(shake128incctx *state) {
-    state->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (state->ctx == NULL) {
-        exit(111);
-    }
     keccak_inc_init(state->ctx);
 }
 
@@ -542,23 +539,18 @@ __device__ void shake128_inc_squeeze(uint8_t *output, size_t outlen, shake128inc
     keccak_inc_squeeze(output, outlen, state->ctx, SHAKE128_RATE);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake128_inc_ctx_clone(shake128incctx *dest, const shake128incctx *src) {
-    dest->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (dest->ctx == NULL) {
-        exit(111);
-    }
     memcpy(dest->ctx, src->ctx, PQC_SHAKEINCCTX_BYTES);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake128_inc_ctx_release(shake128incctx *state) {
-    free(state->ctx);
+    (void)state;
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake256_inc_init(shake256incctx *state) {
-    state->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (state->ctx == NULL) {
-        exit(111);
-    }
     keccak_inc_init(state->ctx);
 }
 
@@ -574,16 +566,14 @@ __device__ void shake256_inc_squeeze(uint8_t *output, size_t outlen, shake256inc
     keccak_inc_squeeze(output, outlen, state->ctx, SHAKE256_RATE);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake256_inc_ctx_clone(shake256incctx *dest, const shake256incctx *src) {
-    dest->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (dest->ctx == NULL) {
-        exit(111);
-    }
     memcpy(dest->ctx, src->ctx, PQC_SHAKEINCCTX_BYTES);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake256_inc_ctx_release(shake256incctx *state) {
-    free(state->ctx);
+    (void)state;
 }
 
 /*************************************************
@@ -597,11 +587,8 @@ __device__ void shake256_inc_ctx_release(shake256incctx *state) {
  *                                            into s
  *              - size_t inlen: length of input in bytes
  **************************************************/
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake128_absorb(shake128ctx *state, const uint8_t *input, size_t inlen) {
-    state->ctx = malloc(PQC_SHAKECTX_BYTES);
-    if (state->ctx == NULL) {
-        exit(111);
-    }
     keccak_absorb(state->ctx, SHAKE128_RATE, input, inlen, 0x1F);
 }
 
@@ -621,17 +608,15 @@ __device__ void shake128_squeezeblocks(uint8_t *output, size_t nblocks, shake128
     keccak_squeezeblocks(output, nblocks, state->ctx, SHAKE128_RATE);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake128_ctx_clone(shake128ctx *dest, const shake128ctx *src) {
-    dest->ctx = malloc(PQC_SHAKECTX_BYTES);
-    if (dest->ctx == NULL) {
-        exit(111);
-    }
     memcpy(dest->ctx, src->ctx, PQC_SHAKECTX_BYTES);
 }
 
 /** Release the allocated state. Call only once. */
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake128_ctx_release(shake128ctx *state) {
-    free(state->ctx);
+    (void)state;
 }
 
 /*************************************************
@@ -645,11 +630,8 @@ __device__ void shake128_ctx_release(shake128ctx *state) {
  *                                            into s
  *              - size_t inlen: length of input in bytes
  **************************************************/
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake256_absorb(shake256ctx *state, const uint8_t *input, size_t inlen) {
-    state->ctx = malloc(PQC_SHAKECTX_BYTES);
-    if (state->ctx == NULL) {
-        exit(111);
-    }
     keccak_absorb(state->ctx, SHAKE256_RATE, input, inlen, 0x1F);
 }
 
@@ -669,17 +651,15 @@ __device__ void shake256_squeezeblocks(uint8_t *output, size_t nblocks, shake256
     keccak_squeezeblocks(output, nblocks, state->ctx, SHAKE256_RATE);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake256_ctx_clone(shake256ctx *dest, const shake256ctx *src) {
-    dest->ctx = malloc(PQC_SHAKECTX_BYTES);
-    if (dest->ctx == NULL) {
-        exit(111);
-    }
     memcpy(dest->ctx, src->ctx, PQC_SHAKECTX_BYTES);
 }
 
 /** Release the allocated state. Call only once. */
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void shake256_ctx_release(shake256ctx *state) {
-    free(state->ctx);
+    (void)state;
 }
 
 /*************************************************
@@ -744,24 +724,19 @@ __device__ void shake256(uint8_t *output, size_t outlen,
     shake256_ctx_release(&s);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_256_inc_init(sha3_256incctx *state) {
-    state->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (state->ctx == NULL) {
-        exit(111);
-    }
     keccak_inc_init(state->ctx);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_256_inc_ctx_clone(sha3_256incctx *dest, const sha3_256incctx *src) {
-    dest->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (dest->ctx == NULL) {
-        exit(111);
-    }
     memcpy(dest->ctx, src->ctx, PQC_SHAKEINCCTX_BYTES);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_256_inc_ctx_release(sha3_256incctx *state) {
-    free(state->ctx);
+    (void)state;
 }
 
 __device__ void sha3_256_inc_absorb(sha3_256incctx *state, const uint8_t *input, size_t inlen) {
@@ -805,19 +780,13 @@ __device__ void sha3_256(uint8_t *output, const uint8_t *input, size_t inlen) {
     }
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_384_inc_init(sha3_384incctx *state) {
-    state->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (state->ctx == NULL) {
-        exit(111);
-    }
     keccak_inc_init(state->ctx);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_384_inc_ctx_clone(sha3_384incctx *dest, const sha3_384incctx *src) {
-    dest->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (dest->ctx == NULL) {
-        exit(111);
-    }
     memcpy(dest->ctx, src->ctx, PQC_SHAKEINCCTX_BYTES);
 }
 
@@ -825,8 +794,9 @@ __device__ void sha3_384_inc_absorb(sha3_384incctx *state, const uint8_t *input,
     keccak_inc_absorb(state->ctx, SHA3_384_RATE, input, inlen);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_384_inc_ctx_release(sha3_384incctx *state) {
-    free(state->ctx);
+    (void)state;
 }
 
 __device__ void sha3_384_inc_finalize(uint8_t *output, sha3_384incctx *state) {
@@ -866,19 +836,13 @@ __device__ void sha3_384(uint8_t *output, const uint8_t *input, size_t inlen) {
     }
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_512_inc_init(sha3_512incctx *state) {
-    state->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (state->ctx == NULL) {
-        exit(111);
-    }
     keccak_inc_init(state->ctx);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_512_inc_ctx_clone(sha3_512incctx *dest, const sha3_512incctx *src) {
-    dest->ctx = malloc(PQC_SHAKEINCCTX_BYTES);
-    if (dest->ctx == NULL) {
-        exit(111);
-    }
     memcpy(dest->ctx, src->ctx, PQC_SHAKEINCCTX_BYTES);
 }
 
@@ -886,8 +850,9 @@ __device__ void sha3_512_inc_absorb(sha3_512incctx *state, const uint8_t *input,
     keccak_inc_absorb(state->ctx, SHA3_512_RATE, input, inlen);
 }
 
+/* GPU 에서는 스레드별 malloc이 느리고 exit를 쓸 수 없으므로 고정 크기 배열로 선언 */
 __device__ void sha3_512_inc_ctx_release(sha3_512incctx *state) {
-    free(state->ctx);
+    (void)state;
 }
 
 __device__ void sha3_512_inc_finalize(uint8_t *output, sha3_512incctx *state) {

@@ -1,7 +1,7 @@
 #ifndef PQCLEAN_MLDSA87_CLEAN_PACKING_H
 #define PQCLEAN_MLDSA87_CLEAN_PACKING_H
 #include "params.h"
-#include "polyvec.h"
+#include "polyvec.cuh"
 #include <stdint.h>
 
 __device__ void PQCLEAN_MLDSA87_CLEAN_pack_pk(uint8_t pk[PQCLEAN_MLDSA87_CLEAN_CRYPTO_PUBLICKEYBYTES], const uint8_t rho[SEEDBYTES], const polyveck *t1);
