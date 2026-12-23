@@ -47,7 +47,9 @@ static const char *IM_NAME[NIM] = { "base <<<1,1>>>", "main <<<1,64>>>" };
 static uint8_t *d_seed, *d_pk, *d_sk, *d_sig, *d_msg;
 static size_t *d_siglen;
 static int *d_ret;
-static polyvecl *d_mat;                 /* 행렬 A (main 커널용, 약 57 KB) */
+static kg_ws *d_kg;                     /* main 커널 작업 공간 (KeyGen / Sign / Verify) */
+static sg_ws *d_sg;
+static vf_ws *d_vf;
 static cudaEvent_t g_e0, g_e1;          /* 커널 시작·끝 시각 */
 
 /**************************************************
@@ -99,9 +101,9 @@ static void launch(int im, int op) {
         else if (op == OP_SG) { sign_base_kernel<<<1, 1>>>(d_sig, d_siglen, d_msg, VEC_MLEN, nullptr, 0, d_sk, d_ret); }
         else                  { verify_base_kernel<<<1, 1>>>(d_sig, VEC_SIGB, d_msg, VEC_MLEN, nullptr, 0, d_pk, d_ret); }
     } else {
-        if (op == OP_KG)      { keygen_kernel<<<1, THREADS>>>(d_seed, d_pk, d_sk, d_mat); }
-        else if (op == OP_SG) { sign_kernel<<<1, THREADS>>>(d_sig, d_siglen, d_msg, VEC_MLEN, nullptr, 0, d_sk, d_mat, d_ret); }
-        else                  { verify_kernel<<<1, THREADS>>>(d_sig, VEC_SIGB, d_msg, VEC_MLEN, nullptr, 0, d_pk, d_mat, d_ret); }
+        if (op == OP_KG)      { keygen_kernel<<<1, THREADS>>>(d_seed, d_pk, d_sk, d_kg); }
+        else if (op == OP_SG) { sign_kernel<<<1, THREADS>>>(d_sig, d_siglen, d_msg, VEC_MLEN, nullptr, 0, d_sk, d_sg, d_ret); }
+        else                  { verify_kernel<<<1, THREADS>>>(d_sig, VEC_SIGB, d_msg, VEC_MLEN, nullptr, 0, d_pk, d_vf, d_ret); }
     }
 }
 
@@ -192,7 +194,9 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&d_msg, VEC_MLEN));
     CK(cudaMalloc(&d_siglen, sizeof(size_t)));
     CK(cudaMalloc(&d_ret, sizeof(int)));
-    CK(cudaMalloc(&d_mat, K * sizeof(polyvecl)));
+    CK(cudaMalloc(&d_kg, sizeof(kg_ws)));
+    CK(cudaMalloc(&d_sg, sizeof(sg_ws)));
+    CK(cudaMalloc(&d_vf, sizeof(vf_ws)));
     CK(cudaEventCreate(&g_e0));
     CK(cudaEventCreate(&g_e1));
 

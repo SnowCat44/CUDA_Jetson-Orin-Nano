@@ -5,6 +5,7 @@
 #include "polyvec.cuh"
 // #include "randombytes.h"
 #include "symmetric.cuh"
+#include "mldsa.cuh"
 #include <stdint.h>
 
 __global__ void verify_kernel(const uint8_t *sig,
@@ -14,7 +15,7 @@ __global__ void verify_kernel(const uint8_t *sig,
         const uint8_t *ctx,
         size_t ctxlen,
         const uint8_t *pk,
-        polyvecl *mat,
+        vf_ws *w,
         int *ret) // return values: 0 = success, -1 = error
 {
     const unsigned int t = threadIdx.x;
@@ -25,10 +26,18 @@ __global__ void verify_kernel(const uint8_t *sig,
     uint8_t mu[CRHBYTES];
     uint8_t c[CTILDEBYTES];
     uint8_t c2[CTILDEBYTES];
-    poly cp;
-    polyvecl z;
-    polyveck t1, w1, h;
+    polyvecl *mat = w->mat;
+    poly &cp = w->cp;
+    polyvecl &z = w->z;
+    polyveck &t1 = w->t1, &w1 = w->w1, &h = w->h;
     shake256incctx state;
+
+    if (t < K * L) {
+        const unsigned int r = t / L, c = t % L;
+        PQCLEAN_MLDSA87_CLEAN_poly_uniform(&mat[r].vec[c], pk, (uint16_t)((r << 8) + c));
+    }
+    __syncthreads();
+    if (t != 0) { return; }
 
     if (ctxlen > 255 || siglen != PQCLEAN_MLDSA87_CLEAN_CRYPTO_BYTES) {
         *ret = -1;
@@ -60,12 +69,6 @@ __global__ void verify_kernel(const uint8_t *sig,
 
     /* Matrix-vector multiplication; compute Az - c2^dt1 */
     PQCLEAN_MLDSA87_CLEAN_poly_challenge(&cp, c);
-    if (t < K * L) {
-        const unsigned int r = t / L, c = t % L;
-        PQCLEAN_MLDSA87_CLEAN_poly_uniform(&mat[r].vec[c], rho, (uint16_t)((r << 8) + c));
-    }
-    __syncthreads();
-    if (t != 0) { return; }
 
     PQCLEAN_MLDSA87_CLEAN_polyvecl_ntt(&z);
     PQCLEAN_MLDSA87_CLEAN_polyvec_matrix_pointwise_montgomery(&w1, mat, &z);

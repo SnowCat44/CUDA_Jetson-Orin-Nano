@@ -5,17 +5,19 @@
 #include "polyvec.cuh"
 // #include "randombytes.h"
 #include "symmetric.cuh"
+#include "mldsa.cuh"
 #include <stdint.h>
 
-__global__ void keygen_kernel(const uint8_t *seed, uint8_t *pk, uint8_t *sk, polyvecl *mat)
+__global__ void keygen_kernel(const uint8_t *seed, uint8_t *pk, uint8_t *sk, kg_ws *w)
 {
     const unsigned int t = threadIdx.x;
 
     __shared__ uint8_t seedbuf[2 * SEEDBYTES + CRHBYTES];
     uint8_t tr[TRBYTES];
     const uint8_t *rho, *rhoprime, *key;
-    polyvecl s1, s1hat;
-    polyveck s2, t1, t0;
+    polyvecl *mat = w->mat;
+    polyvecl &s1 = w->s1, &s1hat = w->s1hat;
+    polyveck &s2 = w->s2, &t1 = w->t1, &t0 = w->t0;
 
     /* randombytes(seedbuf, SEEDBYTES); 대체 - 입력 시드 사용 */
     if (t == 0) {
