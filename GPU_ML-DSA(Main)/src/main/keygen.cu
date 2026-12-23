@@ -18,7 +18,6 @@ __global__ void keygen_kernel(const uint8_t *seed, uint8_t *pk, uint8_t *sk, pol
     polyveck s2, t1, t0;
 
     /* randombytes(seedbuf, SEEDBYTES); 대체 - 입력 시드 사용 */
-    for (int i = 0; i < SEEDBYTES; ++i) { seedbuf[i] = seed[i]; }
     if (t == 0) {
         for (int i = 0; i < SEEDBYTES; ++i) { seedbuf[i] = seed[i]; }
         seedbuf[SEEDBYTES + 0] = K;
