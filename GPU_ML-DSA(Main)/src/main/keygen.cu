@@ -33,18 +33,19 @@ __global__ void keygen_kernel(const uint8_t *seed, uint8_t *pk, uint8_t *sk, kg_
 
     //expand_a
     /* Expand matrix */
-    if (t < K * L) {
+    if (t < K * L) {              // 스레드 0~55: ExpandA
         const unsigned int r = t / L, c = t % L;
         PQCLEAN_MLDSA87_CLEAN_poly_uniform(&mat[r].vec[c], rho, (uint16_t)((r << 8) + c));
     }
-    __syncthreads();
-    if (t != 0) { return; } // 0번 thread를 제외한 나머지 thread는 종료
-
     //expand s 
     /* Sample short vectors s1 and s2 */
-    PQCLEAN_MLDSA87_CLEAN_polyvecl_uniform_eta(&s1, rhoprime, 0);
-    PQCLEAN_MLDSA87_CLEAN_polyveck_uniform_eta(&s2, rhoprime, L);
-
+    else if (t < K * L + L + K) { // 스레드 56~70: ExpandS
+        const unsigned int j = t - K * L;
+        poly *p = (j < L) ? &s1.vec[j] : &s2.vec[j - L];
+        PQCLEAN_MLDSA87_CLEAN_poly_uniform_eta(p, rhoprime, (uint16_t)j);
+    }
+    __syncthreads();
+    if (t != 0) { return; } // 0번 thread를 제외한 나머지 thread는 종료
     
     /* Matrix-vector multiplication */
     s1hat = s1;

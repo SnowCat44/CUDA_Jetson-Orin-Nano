@@ -34,6 +34,7 @@ __global__ void verify_kernel(const uint8_t *sig,
 
     if (t < K * L) {
         const unsigned int r = t / L, c = t % L;
+        /* rho 대신 pk 사용 */
         PQCLEAN_MLDSA87_CLEAN_poly_uniform(&mat[r].vec[c], pk, (uint16_t)((r << 8) + c));
     }
     __syncthreads();

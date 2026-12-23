@@ -32,6 +32,7 @@ __global__ void sign_kernel(uint8_t *sig,
 
     if (t < K * L) {
         const unsigned int r = t / L, c = t % L;
+        /* rho 대신 sk 사용 */
         PQCLEAN_MLDSA87_CLEAN_poly_uniform(&mat[r].vec[c], sk, (uint16_t)((r << 8) + c));
     }
     __syncthreads();
