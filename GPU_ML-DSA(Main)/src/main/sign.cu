@@ -43,6 +43,13 @@ __global__ void sign_kernel(uint8_t *sig,
     }
     __syncthreads();
 
+    rho = seedbuf;
+    tr = rho + SEEDBYTES;
+    key = tr + TRBYTES;
+    rnd = key + SEEDBYTES;
+    mu = rnd + RNDBYTES;
+    rhoprime = mu + CRHBYTES;
+
     if (t == 0){ // 0번 thread만 수행
         PQCLEAN_MLDSA87_CLEAN_unpack_sk(rho, tr, key, &t0, &s1, &s2, sk);
 
@@ -68,13 +75,6 @@ __global__ void sign_kernel(uint8_t *sig,
         PQCLEAN_MLDSA87_CLEAN_polyveck_ntt(&t0);
     }
     __syncthreads();
-
-    rho = seedbuf;
-    tr = rho + SEEDBYTES;
-    key = tr + TRBYTES;
-    rnd = key + SEEDBYTES;
-    mu = rnd + RNDBYTES;
-    rhoprime = mu + CRHBYTES;
 
 rej:
     /* Sample intermediate vector y */
@@ -140,6 +140,7 @@ rej:
             goto decided;
         }
         again = 0; // 모든 rejection 조건 통과
+    decided:;
     }
     __syncthreads();
     if (again) { goto rej; } // rejection 발생 시 다시 샘플링
