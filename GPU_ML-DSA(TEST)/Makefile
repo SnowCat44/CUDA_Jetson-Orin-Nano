@@ -27,19 +27,23 @@ $(B)/mldsa87_gpu: bench/mldsa87_gpu.cu $(R128_OBJ) $(GPU_SRC) $(HDRS) Makefile |
 $(B)/mldsa87_phase: bench/mldsa87_gpu.cu $(R128_PH) $(GPU_SRC) $(HDRS) Makefile | $(B)
 	$(NVCC) $(NVCCFLAGS) -DPHASE_TIMING $(GPU_SRC) $< $(R128_PH) -lcudadevrt -o $@
 $(B)/r128/%.o: src/tasks/%.cu $(HDRS) Makefile | $(B)
+	@mkdir -p $(@D)
 	$(NVCC) $(R128FLAGS) -c $< -o $@
 $(B)/r128/%.o: src/coop/%.cu $(HDRS) Makefile | $(B)
+	@mkdir -p $(@D)
 	$(NVCC) $(R128FLAGS) -c $< -o $@
 $(B)/r128_phase/%.o: src/tasks/%.cu $(HDRS) Makefile | $(B)
+	@mkdir -p $(@D)
 	$(NVCC) $(R128FLAGS) -DPHASE_TIMING -c $< -o $@
 $(B)/r128_phase/%.o: src/coop/%.cu $(HDRS) Makefile | $(B)
+	@mkdir -p $(@D)
 	$(NVCC) $(R128FLAGS) -DPHASE_TIMING -c $< -o $@
 $(B)/make_vectors: tests/make_vectors.c $(REFSRC) $(wildcard reference/*.h tests/*.h) Makefile | $(B)
 	$(CC) -O2 -std=c99 -Ireference $(REFSRC) $< -o $@
 $(B)/vectors.bin: $(B)/make_vectors
 	$< $@ 20 3 100
 $(B):
-	mkdir -p $(B)/r128 $(B)/r128_phase
+	mkdir -p $(B)
 bench: $(B)/mldsa87_gpu $(B)/vectors.bin
 	$(B)/mldsa87_gpu bench $(B)/vectors.bin --multi=$(MULTI) --nb=$(NB) --nbf=$(NBF) --impl=$(IMPL)
 phase: $(B)/mldsa87_phase $(B)/vectors.bin
