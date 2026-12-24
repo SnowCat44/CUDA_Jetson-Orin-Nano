@@ -19,8 +19,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 
-/* main 커널의 블록당 스레드 수: ExpandA 원소 K·L = 56 개를 스레드 하나씩, warp (32) 단위로 올림 → 64 */
-#define THREADS (((K * L) + 31) / 32 * 32)
+#define THREADS (((K * L + L + K) + 31) / 32 * 32)
 
 enum { OP_KG = 0, OP_SG, OP_VF, NOP };
 enum { IM_BASE = 0, IM_MAIN, NIM };
