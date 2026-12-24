@@ -28,6 +28,19 @@ typedef struct {
     int      iters;                            /* 출력: 반복 횟수 */
 } sgm_ws;
 
+#define SG_SPEC_MAX 8                            /* coop: 동시에 계산하는 시도 수의 상한 */
+
+/* coop 전용: 시도 하나의 작업 공간. 동시 시도 수만큼 배열로 할당 */
+typedef struct {
+    polyvecl y, yhat, z;
+    polyveck w0, w1, h;
+    poly     cphat;
+    uint8_t  w1pack[K * POLYW1_PACKEDBYTES];
+    uint8_t  ct[CTILDEBYTES];                  /* c̃ */
+    int      flag[2];                          /* 검사 실패 수 (반복 홀짝별) */
+    unsigned int nh_row[2][K];                 /* 행별 힌트 수 (반복 홀짝별) */
+} sg_try;
+
 __device__ void sgm_unpack8(const uint8_t *sk, unsigned int tau, unsigned int g, int32_t *a);
 
 #endif

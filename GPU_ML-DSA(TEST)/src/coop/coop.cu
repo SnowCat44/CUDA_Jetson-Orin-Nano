@@ -83,19 +83,22 @@ __global__ void __launch_bounds__(TK_TPB) keygen_kernel(kgm_ws *w) {
 /**************************************************
  * 이름: sign_kernel
  *
- * 설명: Sign 협력 커널 <<<nb, 128>>>
+ * 설명: Sign 협력 커널 <<<nb, 128>>>. 시도 m개를 한 반복에서 동시에 계산
  *       P1 ExpandA 56개 + μ·ρ'' 해시 (warp 작업) ‖ sk 풀기 + NTT 23개 (블록 작업) → grid.sync
- *       반복 { L1 y 생성 + NTT (블록 작업 L개) → L2 행 계산 (K개) → L3 블록 0: c̃ 해시, SampleInBall, NTT(c)
- *              → L4 검사 (L+K개) → 판정 }  (각 단계 사이 grid.sync)
- *       채택이면 블록 0 이 서명 패킹. 판정 칸은 시도마다 번갈아 쓰는 2칸 (par)
+ *       반복 { L1 y 생성 + NTT (m·L개) → L2 행 계산 (m·K개) → L3 시도마다 블록 하나: c̃ 해시, SampleInBall, NTT(c)
+ *              → L4 검사 (m·(L+K)개) → 판정 }  (각 단계 사이 grid.sync)
+ *       통과한 시도 중 번호가 가장 빠른 것을 채택하므로 서명은 m 과 무관하게 같음. 채택이면 블록 0 이 서명 패킹
+ *       판정 칸은 반복마다 번갈아 쓰는 2칸 (par)
  *
  * 인수: - w: Sign 작업 공간 (sk·msg·mlen 입력, sig·iters 출력)
+ *       - tr: 시도별 작업 공간 m개
+ *       - m: 동시 시도 수 (1..SG_SPEC_MAX, 1 이면 한 번에 하나씩 차례로 시도)
  **************************************************/
-__global__ void __launch_bounds__(TK_TPB) sign_kernel(sgm_ws *w) {
+__global__ void __launch_bounds__(TK_TPB) sign_kernel(sgm_ws *w, sg_try *tr, int m) {
     cg::grid_group grid = cg::this_grid();
     __shared__ tk::smem sm;
     const unsigned t = threadIdx.x, b = blockIdx.x, nb = gridDim.x, warp = t >> 5;
-    const unsigned gw = b * TK_WPB + warp, nw = nb * TK_WPB;
+    const unsigned gw = b * TK_WPB + warp, nw = nb * TK_WPB, um = (unsigned)m;
     PH_BEGIN(PH_F_SGPREP);
     tk::block_init(&sm);
 
@@ -111,32 +114,37 @@ __global__ void __launch_bounds__(TK_TPB) sign_kernel(sgm_ws *w) {
     FOR_BLOCK_TASKS_REV(tau, L + 2 * K) { tk::b_sg_unpack_ntt(w, tau, &sm); }
     grid.sync();
 
-    int it = 0;
-    for (;;) {
-        const int par = it & 1;
-        if (b == 0 && t == 0) {
-            w->flag[par] = 0;
-            for (int k = 0; k < K; ++k) { w->nh_row[par][k] = 0; }
+    unsigned win = 0;
+    int round = 0;
+    for (;; ++round) {
+        const int par = round & 1;
+        if (b == 0 && t < um) {                            /* 스레드 t 가 시도 t 의 판정 칸 초기화 */
+            tr[t].flag[par] = 0;
+            for (int k = 0; k < K; ++k) { tr[t].nh_row[par][k] = 0; }
         }
         PH_ENTER(PH_F_Y);
-        FOR_BLOCK_TASKS(l, L) { tk::b_sg_y_ntt(w, l, (uint16_t)it, &sm); }
-        ++it;
+        tk::b_sg_y_ntt(w, tr, b, nb, um * L, (unsigned)round * um, &sm);
         grid.sync();
         PH_ENTER(PH_F_SGROWS);
-        FOR_BLOCK_TASKS(k, K) { tk::b_sg_row(w, k, &sm); }
+        FOR_BLOCK_TASKS(j, um * K) { tk::b_sg_row(w, &tr[j / K], j % K, &sm); }
         grid.sync();
         PH_ENTER(PH_F_CHAL);
-        if (b == 0) { tk::b_sg_challenge(w, &sm); }
+        FOR_BLOCK_TASKS(j, um) { tk::b_sg_challenge(w, &tr[j], &sm); }
         grid.sync();
         PH_ENTER(PH_F_CHECK);
-        FOR_BLOCK_TASKS(tau, L + K) { tk::b_sg_check(w, tau, par, &sm); }
+        FOR_BLOCK_TASKS(j, um * (L + K)) {                 /* 모든 시도의 z 검사부터. 두 번째 작업부터는 이미 탈락한 시도 생략 */
+            sg_try *q = &tr[j % um];
+            if (j >= nb && tk::b_sg_failed(q, par, &sm)) { continue; }
+            tk::b_sg_check(w, q, j / um, par, &sm);
+        }
         grid.sync();
-        if (tk::b_sg_accept(w, par)) { break; }
+        for (win = 0; win < um && !tk::b_sg_accept(&tr[win], par); ++win) { }
+        if (win < um) { break; }
     }
     PH_ENTER(PH_F_PACK);
     if (b == 0) {
-        tk::b_sg_pack(w, (it - 1) & 1, &sm);
-        if (t == 0) { w->iters = it; }
+        tk::b_sg_pack(w, &tr[win], round & 1, &sm);
+        if (t == 0) { w->iters = round * m + (int)win + 1; }
     }
     PH_ENTER(PH_END);
 }

@@ -321,21 +321,35 @@ __device__ void b_sg_unpack_ntt(sgm_ws *w, unsigned tau, smem *sm) {
 /**************************************************
  * 이름: b_sg_y_ntt
  *
- * 설명: Sign 마스크 다항식 l 하나: warp 0 이 y[l] = ExpandMask(ρ'', L·nonce + l) 후 블록 전체가 ŷ[l] = NTT(y[l])
+ * 설명: 블록이 맡은 마스크 다항식 (작업 first, first+step, …) 의 y 생성과 NTT
+ *       작업 j = 시도 j/L 의 다항식 j%L: y = ExpandMask(ρ'', L·(nonce0 + j/L) + j%L), ŷ = NTT(y)
+ *       해시는 warp 마다 작업 하나씩 최대 4개를 동시에, NTT 는 블록 전체가 하나씩 차례로 처리
  *
- * 인수: - w: Sign 작업 공간 (rhoprime 읽기, y·yhat 쓰기)
- *       - l: 다항식 번호 0..L−1
- *       - nonce: 시도 번호
+ * 인수: - w: Sign 작업 공간 (rhoprime 읽기)
+ *       - tr: 시도별 작업 공간 배열 (y·yhat 쓰기)
+ *       - first: 블록의 첫 작업 번호 (= 블록 번호)
+ *       - step: 작업 번호 간격 (= 블록 수)
+ *       - n: 전체 작업 수 (= L·동시 시도 수)
+ *       - nonce0: 이번 반복의 첫 시도 번호
  *       - sm: 블록 공유메모리
  **************************************************/
-__device__ void b_sg_y_ntt(sgm_ws *w, unsigned l, uint16_t nonce, smem *sm) {
-    const unsigned t = threadIdx.x;
-    if (t < 32) { w_poly_gamma1(&w->y.vec[l], w->rhoprime, (uint16_t)(L * nonce + l), &sm->st[0], sm->buf[0]); }
-    __syncthreads();
-    sm->a[t] = w->y.vec[l].coeffs[t];
-    sm->a[t + 128] = w->y.vec[l].coeffs[t + 128];
-    __syncthreads();
-    ntt_store(w->yhat.vec[l].coeffs, sm);
+__device__ void b_sg_y_ntt(const sgm_ws *w, sg_try *tr, unsigned first, unsigned step, unsigned n, unsigned nonce0, smem *sm) {
+    const unsigned t = threadIdx.x, warp = t >> 5;
+    for (unsigned base = first; base < n; base += TK_WPB * step) {
+        const unsigned mine = base + warp * step;
+        if (mine < n) {
+            const unsigned l = mine % L;
+            w_poly_gamma1(&tr[mine / L].y.vec[l], w->rhoprime, (uint16_t)(L * (nonce0 + mine / L) + l), &sm->st[warp], sm->buf[warp]);
+        }
+        __syncthreads();
+        for (unsigned q = 0, j = base; q < TK_WPB && j < n; ++q, j += step) {
+            const int32_t *y = tr[j / L].y.vec[j % L].coeffs;
+            sm->a[t] = y[t];
+            sm->a[t + 128] = y[t + 128];
+            __syncthreads();
+            ntt_store(tr[j / L].yhat.vec[j % L].coeffs, sm);
+        }
+    }
 }
 
 /**************************************************
@@ -343,15 +357,16 @@ __device__ void b_sg_y_ntt(sgm_ws *w, unsigned l, uint16_t nonce, smem *sm) {
  *
  * 설명: Sign 행 k: w = 역NTT(reduce32(Σ_l Â[k][l] ∘ ŷ[l])) → caddq → decompose 로 (w1, w0) 생성, w1 패킹
  *
- * 인수: - w: Sign 작업 공간
+ * 인수: - w: Sign 작업 공간 (읽기)
+ *       - tr: 시도의 작업 공간
  *       - k: 행 번호 0..K−1
  *       - sm: 블록 공유메모리
  **************************************************/
-__device__ void b_sg_row(sgm_ws *w, unsigned k, smem *sm) {
+__device__ void b_sg_row(const sgm_ws *w, sg_try *tr, unsigned k, smem *sm) {
     const unsigned t = threadIdx.x;
     for (unsigned c = t; c < (unsigned)N; c += 128) {
-        int32_t acc = MT_MR(w->mat[k].vec[0].coeffs[c], w->yhat.vec[0].coeffs[c]);
-        for (int l = 1; l < L; ++l) { acc += MT_MR(w->mat[k].vec[l].coeffs[c], w->yhat.vec[l].coeffs[c]); }
+        int32_t acc = MT_MR(w->mat[k].vec[0].coeffs[c], tr->yhat.vec[0].coeffs[c]);
+        for (int l = 1; l < L; ++l) { acc += MT_MR(w->mat[k].vec[l].coeffs[c], tr->yhat.vec[l].coeffs[c]); }
         sm->a[c] = PQCLEAN_MLDSA87_CLEAN_reduce32(acc);
     }
     __syncthreads();
@@ -359,34 +374,35 @@ __device__ void b_sg_row(sgm_ws *w, unsigned k, smem *sm) {
     int32_t h0, h1, l0, l1;
     h0 = PQCLEAN_MLDSA87_CLEAN_decompose(&l0, PQCLEAN_MLDSA87_CLEAN_caddq(sm->a[2 * t]));
     h1 = PQCLEAN_MLDSA87_CLEAN_decompose(&l1, PQCLEAN_MLDSA87_CLEAN_caddq(sm->a[2 * t + 1]));
-    w->w1.vec[k].coeffs[2 * t] = h0;
-    w->w1.vec[k].coeffs[2 * t + 1] = h1;
-    w->w0.vec[k].coeffs[2 * t] = l0;
-    w->w0.vec[k].coeffs[2 * t + 1] = l1;
-    w->w1pack[k * POLYW1_PACKEDBYTES + t] = (uint8_t)(h0 | (h1 << 4));
+    tr->w1.vec[k].coeffs[2 * t] = h0;
+    tr->w1.vec[k].coeffs[2 * t + 1] = h1;
+    tr->w0.vec[k].coeffs[2 * t] = l0;
+    tr->w0.vec[k].coeffs[2 * t + 1] = l1;
+    tr->w1pack[k * POLYW1_PACKEDBYTES + t] = (uint8_t)(h0 | (h1 << 4));
     __syncthreads();
 }
 
 /**************************************************
  * 이름: b_sg_challenge
  *
- * 설명: c̃ = SHAKE256(μ ‖ w1 패킹) 을 서명 앞부분에 기록, c = SampleInBall(c̃), ĉ = NTT(c)
+ * 설명: c̃ = SHAKE256(μ ‖ w1 패킹) 을 시도의 ct 에 기록, c = SampleInBall(c̃), ĉ = NTT(c)
  *       μ, w1 패킹은 copy_cg 로 공유메모리에 복사 (다른 블록 결과). 해시·SampleInBall 은 warp 0
  *
- * 인수: - w: Sign 작업 공간 (mu·w1pack 읽기, sig[0..63]·cp·cphat 쓰기)
+ * 인수: - w: Sign 작업 공간 (mu 읽기)
+ *       - tr: 시도의 작업 공간 (w1pack 읽기, ct·cphat 쓰기)
  *       - sm: 블록 공유메모리
  **************************************************/
-__device__ void b_sg_challenge(sgm_ws *w, smem *sm) {
+__device__ void b_sg_challenge(const sgm_ws *w, sg_try *tr, smem *sm) {
     const unsigned t = threadIdx.x;
     copy_cg(sm->big, w->mu, CRHBYTES);
-    copy_cg(sm->big + CRHBYTES, w->w1pack, K * POLYW1_PACKEDBYTES);
+    copy_cg(sm->big + CRHBYTES, tr->w1pack, K * POLYW1_PACKEDBYTES);
     if (t < 32) {
         wk::shake256x(sm->ct, CTILDEBYTES, &sm->st[0], sm->big, CRHBYTES + K * POLYW1_PACKEDBYTES);
-        for (unsigned i = t; i < CTILDEBYTES; i += 32) { w->sig[i] = sm->ct[i]; }
+        for (unsigned i = t; i < CTILDEBYTES; i += 32) { tr->ct[i] = sm->ct[i]; }
         w_challenge(sm->a, sm->ct, &sm->st[0], sm->buf[0]);   /* μ ‖ w1 복사본은 해시 후 불필요 */
     }
     __syncthreads();
-    ntt_store(w->cphat.coeffs, sm);
+    ntt_store(tr->cphat.coeffs, sm);
 }
 
 /**************************************************
@@ -397,12 +413,13 @@ __device__ void b_sg_challenge(sgm_ws *w, smem *sm) {
  *       tau ≥ L : 행 k = tau−L 의 ‖w0 − c·s2‖ < γ2−β, ‖c·t0‖ < γ2, 힌트 생성
  *       실패 수는 flag[par], 행별 힌트 수는 nh_row[par][k] 에 원자적 누적
  *
- * 인수: - w: Sign 작업 공간
+ * 인수: - w: Sign 작업 공간 (읽기)
+ *       - tr: 시도의 작업 공간
  *       - tau: 작업 번호 0..L+K−1
- *       - par: 시도 번호의 홀짝
+ *       - par: 반복 번호의 홀짝
  *       - sm: 블록 공유메모리
  **************************************************/
-__device__ void b_sg_check(sgm_ws *w, unsigned tau, int par, smem *sm) {
+__device__ void b_sg_check(const sgm_ws *w, sg_try *tr, unsigned tau, int par, smem *sm) {
     const unsigned t = threadIdx.x;
     const bool isz = tau < (unsigned)L;
     const unsigned k = isz ? 0 : tau - L;
@@ -410,77 +427,100 @@ __device__ void b_sg_check(sgm_ws *w, unsigned tau, int par, smem *sm) {
     unsigned cnt = 0;
     int32_t w0p[2] = { 0, 0 };
     const int32_t *s = isz ? w->s1hat.vec[tau].coeffs : w->s2hat.vec[k].coeffs;
-    sm->a[t] = MT_MR(w->cphat.coeffs[t], s[t]);
-    sm->a[t + 128] = MT_MR(w->cphat.coeffs[t + 128], s[t + 128]);
+    sm->a[t] = MT_MR(tr->cphat.coeffs[t], s[t]);
+    sm->a[t + 128] = MT_MR(tr->cphat.coeffs[t + 128], s[t + 128]);
     __syncthreads();
     invntt_tomont_coop(sm->a, sm->z, t);
     for (int q = 0; q < 2; ++q) {
         const unsigned c = t + 128 * q;
         if (isz) {
-            int32_t v = PQCLEAN_MLDSA87_CLEAN_reduce32(sm->a[c] + w->y.vec[tau].coeffs[c]);
-            w->z.vec[tau].coeffs[c] = v;
+            int32_t v = PQCLEAN_MLDSA87_CLEAN_reduce32(sm->a[c] + tr->y.vec[tau].coeffs[c]);
+            tr->z.vec[tau].coeffs[c] = v;
             bad |= mt_over(v, GAMMA1 - BETA);
         } else {
-            int32_t v = PQCLEAN_MLDSA87_CLEAN_reduce32(w->w0.vec[k].coeffs[c] - sm->a[c]);
+            int32_t v = PQCLEAN_MLDSA87_CLEAN_reduce32(tr->w0.vec[k].coeffs[c] - sm->a[c]);
             w0p[q] = v;
             bad |= mt_over(v, GAMMA2 - BETA);
         }
     }
     __syncthreads();
     if (!isz) {                                            /* 블록 전체가 같은 분기 */
-        sm->a[t] = MT_MR(w->cphat.coeffs[t], w->t0hat.vec[k].coeffs[t]);
-        sm->a[t + 128] = MT_MR(w->cphat.coeffs[t + 128], w->t0hat.vec[k].coeffs[t + 128]);
+        sm->a[t] = MT_MR(tr->cphat.coeffs[t], w->t0hat.vec[k].coeffs[t]);
+        sm->a[t + 128] = MT_MR(tr->cphat.coeffs[t + 128], w->t0hat.vec[k].coeffs[t + 128]);
         __syncthreads();
         invntt_tomont_coop(sm->a, sm->z, t);
         for (int q = 0; q < 2; ++q) {
             const unsigned c = t + 128 * q;
             int32_t hv = PQCLEAN_MLDSA87_CLEAN_reduce32(sm->a[c]);
             bad |= mt_over(hv, GAMMA2);
-            unsigned hb = PQCLEAN_MLDSA87_CLEAN_make_hint(w0p[q] + hv, w->w1.vec[k].coeffs[c]);
-            w->h.vec[k].coeffs[c] = (int32_t)hb;
+            unsigned hb = PQCLEAN_MLDSA87_CLEAN_make_hint(w0p[q] + hv, tr->w1.vec[k].coeffs[c]);
+            tr->h.vec[k].coeffs[c] = (int32_t)hb;
             cnt += hb;
         }
-        if (cnt) { atomicAdd(&w->nh_row[par][k], cnt); }
+        if (cnt) { atomicAdd(&tr->nh_row[par][k], cnt); }
     }
-    if (bad) { atomicAdd(&w->flag[par], 1); }
+    if (bad) { atomicAdd(&tr->flag[par], 1); }
     __syncthreads();
+}
+
+/**************************************************
+ * 이름: b_sg_failed
+ *
+ * 설명: 이 시도가 이미 탈락했는지 확인. 스레드 0 이 읽은 값을 블록 전체가 같이 사용
+ *       (다른 블록이 검사 중이라 스레드마다 직접 읽으면 값이 갈릴 수 있음)
+ *
+ * 인수: - tr: 시도의 작업 공간 (flag 읽기)
+ *       - par: 반복 번호의 홀짝
+ *       - sm: 블록 공유메모리
+ *
+ * 이미 탈락이면 true 를 반환
+ **************************************************/
+__device__ bool b_sg_failed(const sg_try *tr, int par, smem *sm) {
+    if (threadIdx.x == 0) { sm->skip = __ldcg(&tr->flag[par]); }
+    __syncthreads();
+    const bool failed = sm->skip != 0;
+    __syncthreads();
+    return failed;
 }
 
 /**************************************************
  * 이름: b_sg_accept
  *
- * 설명: 이번 시도의 채택 여부 판정. 실패 수 flag[par] = 0 이고 힌트 총수 ≤ OMEGA 이면 채택
+ * 설명: 시도 하나의 채택 여부 판정. 실패 수 flag[par] = 0 이고 힌트 총수 ≤ OMEGA 이면 채택
  *       다른 블록의 원자적 누적 결과를 __ldcg 로 읽음
  *
- * 인수: - w: Sign 작업 공간
- *       - par: 시도 번호의 홀짝
+ * 인수: - tr: 시도의 작업 공간
+ *       - par: 반복 번호의 홀짝
  *
  * 채택이면 true 를 반환
  **************************************************/
-__device__ bool b_sg_accept(sgm_ws *w, int par) {
+__device__ bool b_sg_accept(const sg_try *tr, int par) {
+    if (__ldcg(&tr->flag[par])) { return false; }
     unsigned tot = 0;
-    for (int k = 0; k < K; ++k) { tot += __ldcg(&w->nh_row[par][k]); }
-    return __ldcg(&w->flag[par]) == 0 && tot <= (unsigned)OMEGA;
+    for (int k = 0; k < K; ++k) { tot += __ldcg(&tr->nh_row[par][k]); }
+    return tot <= (unsigned)OMEGA;
 }
 
 /**************************************************
  * 이름: b_sg_pack
  *
  * 설명: 채택된 시도의 서명 패킹을 블록 하나가 처리 (src/parallel sg_pack 과 같은 형식)
- *       z (2계수 → 5바이트), 힌트 (행별 인덱스 목록 + 행 끝 누적 개수). 다른 블록 결과는 __ldcg 로 읽음
+ *       c̃ 복사, z (2계수 → 5바이트), 힌트 (행별 인덱스 목록 + 행 끝 누적 개수). 다른 블록 결과는 __ldcg 로 읽음
  *
- * 인수: - w: Sign 작업 공간 (z·h·nh_row 읽기, sig 쓰기)
- *       - par: 채택된 시도 번호의 홀짝
+ * 인수: - w: Sign 작업 공간 (sig 쓰기)
+ *       - tr: 채택된 시도의 작업 공간 (ct·z·h·nh_row 읽기)
+ *       - par: 채택된 반복 번호의 홀짝
  *       - sm: 블록 공유메모리
  **************************************************/
-__device__ void b_sg_pack(sgm_ws *w, int par, smem *sm) {
+__device__ void b_sg_pack(sgm_ws *w, const sg_try *tr, int par, smem *sm) {
     const unsigned t = threadIdx.x;
     uint8_t *zb = w->sig + CTILDEBYTES;
     uint8_t *hb = w->sig + CTILDEBYTES + L * POLYZ_PACKEDBYTES;
+    if (t < CTILDEBYTES) { w->sig[t] = __ldcg(&tr->ct[t]); }
     for (unsigned i = t; i < (unsigned)(L * N / 2); i += blockDim.x) {
         const unsigned l = i / (N / 2), j = i % (N / 2);
-        uint32_t t0v = GAMMA1 - __ldcg(&w->z.vec[l].coeffs[2 * j]);
-        uint32_t t1v = GAMMA1 - __ldcg(&w->z.vec[l].coeffs[2 * j + 1]);
+        uint32_t t0v = GAMMA1 - __ldcg(&tr->z.vec[l].coeffs[2 * j]);
+        uint32_t t1v = GAMMA1 - __ldcg(&tr->z.vec[l].coeffs[2 * j + 1]);
         uint8_t *r = zb + l * POLYZ_PACKEDBYTES + 5 * j;
         r[0] = (uint8_t)(t0v);
         r[1] = (uint8_t)(t0v >> 8);
@@ -490,13 +530,13 @@ __device__ void b_sg_pack(sgm_ws *w, int par, smem *sm) {
         r[4] = (uint8_t)(t1v >> 12);
     }
     unsigned nh[K], tot = 0;
-    for (int k = 0; k < K; ++k) { nh[k] = __ldcg(&w->nh_row[par][k]); tot += nh[k]; }
+    for (int k = 0; k < K; ++k) { nh[k] = __ldcg(&tr->nh_row[par][k]); tot += nh[k]; }
     for (unsigned i = tot + t; i < (unsigned)OMEGA; i += blockDim.x) { hb[i] = 0; }
     int32_t *cntv = sm->a;
     unsigned rowbase = 0;
     for (unsigned k = 0; k < (unsigned)K; ++k) {
-        const bool h0 = __ldcg(&w->h.vec[k].coeffs[2 * t]) != 0;
-        const bool h1 = __ldcg(&w->h.vec[k].coeffs[2 * t + 1]) != 0;
+        const bool h0 = __ldcg(&tr->h.vec[k].coeffs[2 * t]) != 0;
+        const bool h1 = __ldcg(&tr->h.vec[k].coeffs[2 * t + 1]) != 0;
         cntv[t] = (int32_t)(h0 + h1);
         __syncthreads();
         unsigned pos = rowbase;
