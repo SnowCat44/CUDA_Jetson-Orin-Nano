@@ -1,6 +1,7 @@
 #include "wshake.cuh"
 
 namespace wk {
+VARIANT_BEGIN
 __device__ __constant__ Word RC[24] = {
     0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
     0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
@@ -198,4 +199,5 @@ __device__ void shake256x(uint8_t *out, size_t outlen, state *st,
     finalize(st, RATE256);
     squeeze(out, outlen, st, RATE256);
 }
+VARIANT_END
 } // namespace wk

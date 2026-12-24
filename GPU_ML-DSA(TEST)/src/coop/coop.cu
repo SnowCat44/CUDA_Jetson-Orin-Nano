@@ -36,6 +36,9 @@ namespace cg = cooperative_groups;
 #define FOR_BLOCK_TASKS(j, n) for (unsigned j = b; j < (unsigned)(n); j += nb)
 
 namespace cp {
+#ifdef COOP_R128
+namespace r128 {
+#endif
 
 /**************************************************
  * 이름: keygen_kernel
@@ -188,4 +191,7 @@ __global__ void __launch_bounds__(TK_TPB) verify_kernel(vfm_ws *w) {
     if (b == 0) { tk::b_vf_final(w, &sm); }
     PH_ENTER(PH_END);
 }
+#ifdef COOP_R128
+} // namespace r128
+#endif
 } // namespace cp

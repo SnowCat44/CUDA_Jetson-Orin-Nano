@@ -1,5 +1,5 @@
 /*
- * src/tasks/tasks.cuh  ---  A (merged CDP) 와 C (협력 커널) 가 함께 쓰는 작업 함수
+ * src/tasks/tasks.cuh  ---  협력 커널 (src/coop) 이 쓰는 작업 함수
  *
  * 블록 = 128스레드 = warp 4개
  *   warp 작업 (tk::w_*) : warp 하나가 25-lane SHAKE 하나 담당. warp 32스레드 공동 호출, __syncwarp 만 사용
@@ -9,6 +9,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include "wshake.cuh"
+#include "variant.cuh"
 #include "../common/keygen.cuh"
 #include "../common/sign.cuh"
 #include "../common/verify.cuh"
@@ -18,6 +19,7 @@
 #define TK_ABUF (5 * 168 + 2)              /* ExpandA 버퍼 (warp 당) */
 
 namespace tk {
+VARIANT_BEGIN
 /* 블록 공유메모리 */
 struct smem {
     int32_t z[N];                          /* zeta 표 */
@@ -60,4 +62,5 @@ __device__ void b_vf_t1_ntt(vfm_ws *w, unsigned k, smem *sm);
 __device__ void b_vf_c_ntt(vfm_ws *w, smem *sm);
 __device__ void b_vf_row(vfm_ws *w, unsigned k, smem *sm);
 __device__ void b_vf_final(vfm_ws *w, smem *sm);
+VARIANT_END
 } // namespace tk

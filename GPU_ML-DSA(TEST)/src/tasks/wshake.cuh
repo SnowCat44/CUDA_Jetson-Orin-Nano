@@ -9,10 +9,12 @@
  */
 #pragma once
 #include <cuda_runtime.h>
+#include "variant.cuh"
 #include <stddef.h>
 #include <stdint.h>
 
 namespace wk {
+VARIANT_BEGIN
 typedef unsigned long long Word;
 constexpr unsigned FULL = 0xFFFFFFFFu;            /* warp 전체 */
 constexpr unsigned MASK25 = 0x01FFFFFFu;          /* lane 0..24 */
@@ -33,4 +35,5 @@ __device__ void squeeze(uint8_t *out, size_t outlen, state *st, uint32_t rate);
 __device__ void shake256x(uint8_t *out, size_t outlen, state *st,
                           const uint8_t *in1, size_t len1, const uint8_t *in2 = nullptr, size_t len2 = 0,
                           const uint8_t *in3 = nullptr, size_t len3 = 0, const uint8_t *in4 = nullptr, size_t len4 = 0);
+VARIANT_END
 } // namespace wk

@@ -3,6 +3,7 @@
 #include "packing.h"
 
 namespace tk {
+VARIANT_BEGIN
 
 /**************************************************
  * 이름: block_init
@@ -614,4 +615,5 @@ __device__ void b_vf_final(vfm_ws *w, smem *sm) {
     }
     __syncthreads();
 }
+VARIANT_END
 } // namespace tk

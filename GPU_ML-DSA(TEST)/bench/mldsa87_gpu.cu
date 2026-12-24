@@ -27,7 +27,8 @@ static cudaStream_t s0;
 static kgm_ws *d_kg;
 static sgm_ws *d_sg;
 static vfm_ws *d_vf;
-static int g_nb = 16;                                      /* coop 블록 수 */
+static int g_nb[NOP] = { 32, 16, 32 };                     /* coop 블록 수 (KeyGen, Sign, Verify) */
+static bool g_r128[NOP];                                   /* coop: true = 레지스터 128개 제한 빌드 사용 */
 static int g_nbf[NOP] = { 4, 8, 8 };                       /* fused 블록 수 (KeyGen, Sign, Verify) */
 
 /* 키 설정 (Sign: sk, Verify: pk) */
@@ -68,9 +69,10 @@ static void run(int im, int op) {
         else if (op == OP_SG) { coop_launch(fused::sign_kernel, d_sg, g_nbf[op], MT_THREADS); }
         else                  { coop_launch(fused::verify_kernel, d_vf, g_nbf[op], MT_THREADS); }
     } else {
-        if (op == OP_KG)      { coop_launch(cp::keygen_kernel, d_kg, g_nb, TK_TPB); }
-        else if (op == OP_SG) { coop_launch(cp::sign_kernel, d_sg, g_nb, TK_TPB); }
-        else                  { coop_launch(cp::verify_kernel, d_vf, g_nb, TK_TPB); }
+        const bool r = g_r128[op];
+        if (op == OP_KG)      { coop_launch(r ? cp::r128::keygen_kernel : cp::keygen_kernel, d_kg, g_nb[op], TK_TPB); }
+        else if (op == OP_SG) { coop_launch(r ? cp::r128::sign_kernel : cp::sign_kernel, d_sg, g_nb[op], TK_TPB); }
+        else                  { coop_launch(r ? cp::r128::verify_kernel : cp::verify_kernel, d_vf, g_nb[op], TK_TPB); }
     }
 }
 
@@ -177,16 +179,32 @@ static bool parse3(const char *s, int *a) {
     return sscanf(s, "%d,%d,%d%c", &a[0], &a[1], &a[2], &tail) == 3 && a[0] > 0 && a[1] > 0 && a[2] > 0;
 }
 
+/* 블록 수 인자 변환: "a,b,c" (연산별) 또는 "a" (세 연산 공통) */
+static bool parse_nb(const char *s, int *a) {
+    char tail;
+    int x;
+    if (sscanf(s, "%d%c", &x, &tail) == 1 && x > 0) { a[0] = a[1] = a[2] = x; return true; }
+    return parse3(s, a);
+}
+
+/* SM 하나에 동시에 올라가는 최대 블록 수 (레지스터·공유메모리·warp 수로 결정) */
+template <class W>
+static int max_blocks_per_sm(void (*kernel)(W *), int threads) {
+    int n = 0;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, threads, 0));
+    return n;
+}
+
 int main(int argc, char **argv) {
     int n[NOP] = { 200, 1000, 1000 };
     bool use[NIM] = { true, true, true };
     if (argc < 3 || strcmp(argv[1], "bench")) {
-        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=coop블록수] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop]\n", argv[0]);
+        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=KG,SG,VF 또는 공통값 (coop 블록수)] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop]\n", argv[0]);
         return 2;
     }
     for (int i = 3; i < argc; i++) {
         if (!strncmp(argv[i], "--multi=", 8) && parse3(argv[i] + 8, n)) { continue; }
-        if (!strncmp(argv[i], "--nb=", 5) && atoi(argv[i] + 5) > 0) { g_nb = atoi(argv[i] + 5); continue; }
+        if (!strncmp(argv[i], "--nb=", 5) && parse_nb(argv[i] + 5, g_nb)) { continue; }
         if (!strncmp(argv[i], "--nbf=", 6) && parse3(argv[i] + 6, g_nbf)) { continue; }
         if (!strncmp(argv[i], "--impl=", 7)) {
             for (int m = 0; m < NIM; m++) { use[m] = strstr(argv[i] + 7, IM_NAME[m]) != nullptr; }
@@ -206,17 +224,30 @@ int main(int argc, char **argv) {
         use[IM_FUSED] = use[IM_COOP] = false;
     }
     {
-        int per[2][NOP];
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per[0][OP_KG], fused::keygen_kernel, MT_THREADS, 0));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per[0][OP_SG], fused::sign_kernel, MT_THREADS, 0));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per[0][OP_VF], fused::verify_kernel, MT_THREADS, 0));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per[1][OP_KG], cp::keygen_kernel, TK_TPB, 0));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per[1][OP_SG], cp::sign_kernel, TK_TPB, 0));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per[1][OP_VF], cp::verify_kernel, TK_TPB, 0));
+        const int sm = prop.multiProcessorCount;
+        const int cap_f[NOP] = { sm * max_blocks_per_sm(fused::keygen_kernel, MT_THREADS),
+                                 sm * max_blocks_per_sm(fused::sign_kernel, MT_THREADS),
+                                 sm * max_blocks_per_sm(fused::verify_kernel, MT_THREADS) };
+        const int cap[NOP] = { sm * max_blocks_per_sm(cp::keygen_kernel, TK_TPB),
+                               sm * max_blocks_per_sm(cp::sign_kernel, TK_TPB),
+                               sm * max_blocks_per_sm(cp::verify_kernel, TK_TPB) };
+        const int cap_r[NOP] = { sm * max_blocks_per_sm(cp::r128::keygen_kernel, TK_TPB),
+                                 sm * max_blocks_per_sm(cp::r128::sign_kernel, TK_TPB),
+                                 sm * max_blocks_per_sm(cp::r128::verify_kernel, TK_TPB) };
         for (int op = 0; op < NOP; op++) {
-            const int mf = per[0][op] * prop.multiProcessorCount, mc = per[1][op] * prop.multiProcessorCount;
-            if (g_nbf[op] > mf) { g_nbf[op] = mf; }
-            if (g_nb > mc) { g_nb = mc; }
+            if (g_nbf[op] > cap_f[op]) { g_nbf[op] = cap_f[op]; }
+            /* coop: 제한 없는 빌드로 충분하면 그것을, 블록 수가 상한을 넘으면 레지스터 제한 빌드 사용 */
+            g_r128[op] = g_nb[op] > cap[op] && cap_r[op] > cap[op];
+            const int lim = g_r128[op] ? cap_r[op] : cap[op];
+            if (g_nb[op] > lim) {
+                if (use[IM_COOP]) { printf("coop %s: 블록 %d개 → 상한 %d개로 줄임\n", OP_NAME[op], g_nb[op], lim); }
+                g_nb[op] = lim;
+            }
+        }
+        if (use[IM_COOP]) {
+            printf("coop 빌드:");
+            for (int op = 0; op < NOP; op++) { printf("  %s %d블록 (%s)", OP_NAME[op], g_nb[op], g_r128[op] ? "레지스터 제한" : "제한 없음"); }
+            printf("\n");
         }
     }
 
@@ -239,7 +270,7 @@ int main(int argc, char **argv) {
             {
                 /* 단계 누적에는 워밍업 5회도 들어 있으므로 n + 5 로 나눔 */
                 char nm[32];
-                if (im == IM_COOP) { snprintf(nm, sizeof nm, "coop(nb=%d)", g_nb); }
+                if (im == IM_COOP) { snprintf(nm, sizeof nm, "coop(nb=%d)", g_nb[op]); }
                 else if (im == IM_FUSED) { snprintf(nm, sizeof nm, "fused(nb=%d)", g_nbf[op]); }
                 else { snprintf(nm, sizeof nm, "cdp"); }
                 ph_print(nm, op, n[op] + 5, res[im][op]);
@@ -256,7 +287,7 @@ int main(int argc, char **argv) {
     for (int im = 0; im < NIM; im++) {
         if (!use[im]) { continue; }
         char name[32];
-        if (im == IM_COOP) { snprintf(name, sizeof name, "coop(nb=%d)", g_nb); }
+        if (im == IM_COOP) { snprintf(name, sizeof name, "coop(%d,%d,%d)", g_nb[0], g_nb[1], g_nb[2]); }
         else if (im == IM_FUSED) { snprintf(name, sizeof name, "fused(%d,%d,%d)", g_nbf[0], g_nbf[1], g_nbf[2]); }
         else { snprintf(name, sizeof name, "%s", IM_NAME[im]); }
         printf("%-16s %10.1f %10.1f %10.1f %10.2f\n", name, res[im][0], res[im][1], res[im][2], res[im][3]);
