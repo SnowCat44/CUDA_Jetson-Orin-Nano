@@ -3,11 +3,13 @@
 #include "../src/parallel/parent.cuh"
 #include "../src/fused/fused.cuh"
 #include "../src/coop/coop.cuh"
+#include "../src/coop/compare.cuh"
 #include "../tests/verify_cases.h"
 #include "../tests/vectors.h"
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <cmath>
 #include <vector>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -32,7 +34,7 @@ static vfm_ws *d_vf;
 static int g_nb[NOP] = { 32, 16, 32 };                     /* coop 블록 수 (KeyGen, Sign, Verify) */
 static bool g_r128[NOP];                                   /* coop: true = 레지스터 128개 제한 빌드 사용 */
 static sg_try *d_try;                                      /* coop Sign: 시도별 작업 공간 SG_SPEC_MAX개 */
-static int g_spec = 4;                                     /* coop Sign: 동시 시도 수 */
+static int g_spec = 6;                                     /* coop Sign: 동시 시도 수 */
 static int g_nbf[NOP] = { 4, 8, 8 };                       /* fused 블록 수 (KeyGen, Sign, Verify) */
 
 /* 키 설정 (Sign: sk, Verify: pk) */
@@ -259,11 +261,69 @@ static int sweep_sign(const vec_set *v, int n, int sm) {
     return bad;
 }
 
+/* KeyGen 네 방식을 한 번씩 돌아가며 n 회 측정 (회마다 시작 순서 변경). 정답 불일치 수 반환
+ * diff 는 같은 회차의 기준과의 차이 평균, +- 는 그 95% 신뢰구간 */
+static int compare_keygen(const vec_set *v, int n, int sm) {
+    typedef void (*kg_fn)(kgm_ws *);
+    enum { NV = 4 };
+    static const char *NAME[NV] = { "current", "share_seed", "late_ntt", "both" };
+    static const kg_fn FREE[NV] = { cp::keygen_kernel, cp::kg_share_kernel, cp::kg_late_kernel, cp::kg_both_kernel };
+    static const kg_fn LIM[NV] = { cp::r128::keygen_kernel, cp::r128::kg_share_kernel, cp::r128::kg_late_kernel, cp::r128::kg_both_kernel };
+    uint8_t seed[SEEDBYTES];
+    cudaEvent_t e0, e1;
+    int bad = 0;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    vec_seed(0, seed);
+    printf("\nKeyGen 방식 비교 (us), 방식마다 n = %d\n", n);
+    printf("  current: 지금 방식   share_seed: 시드를 블록 0 이 계산해 공유\n  late_ntt: NTT(s1) 을 grid.sync 뒤로   both: 둘 다\n");
+    printf("%6s %-12s %10s %10s %10s %10s %8s\n", "nb", "variant", "avg", "median", "p95", "diff", "+-");
+    for (int nb : { 32, 16 }) {
+        const kg_fn *f = nb > sm * max_blocks_per_sm(FREE[0], TK_TPB) ? LIM : FREE;
+        bool fit = true;
+        for (int k = 0; k < NV; k++) { fit = fit && nb <= sm * max_blocks_per_sm(f[k], TK_TPB); }
+        if (!fit) { printf("%6d 블록을 동시에 올릴 수 없어 건너뜀\n", nb); continue; }
+        std::vector<double> us[NV];
+        for (int i = -WARMUP; i < n; i++) {
+            for (int q = 0; q < NV; q++) {
+                const int k = (q + i + WARMUP) % NV;
+                CK(cudaMemset(d_kg, 0, sizeof(kgm_ws)));   /* 앞 방식의 결과가 남아 정답으로 보이는 일 방지 */
+                upload(OP_KG, seed, nullptr, 0, nullptr);
+                CK(cudaEventRecord(e0, s0));
+                coop_launch(f[k], nb, TK_TPB, d_kg);
+                CK(cudaEventRecord(e1, s0));
+                CK(cudaEventSynchronize(e1));
+                CK(cudaGetLastError());
+                const int ok = output_ok(OP_KG, v, 0);
+                if (i < 0) { continue; }
+                float ms = 0;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                us[k].push_back(ms * 1000.0);
+                bad += !ok;
+            }
+        }
+        for (int k = 0; k < NV; k++) {
+            double avg = 0, d = 0, d2 = 0;
+            for (int i = 0; i < n; i++) {
+                const double x = us[k][i] - us[0][i];
+                avg += us[k][i] / n; d += x / n; d2 += x * x / n;
+            }
+            const double var = d2 - d * d;
+            std::vector<double> s = us[k];
+            std::sort(s.begin(), s.end());
+            printf("%6d %-12s %10.1f %10.1f %10.1f %+10.1f %8.1f\n", nb, NAME[k], avg, s[n / 2], s[(size_t)(0.95 * (n - 1))], d,
+                   1.96 * sqrt((var > 0 ? var : 0) / n));
+        }
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     int n[NOP] = { 200, 1000, 1000 };
     bool use[NIM] = { true, true, true }, sweep = false;
+    int kgcmp = 0;
     if (argc < 3 || strcmp(argv[1], "bench")) {
-        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=KG,SG,VF 또는 공통값 (coop 블록수)] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop] [--spec=동시 시도 수] [--sweep]\n", argv[0]);
+        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=KG,SG,VF 또는 공통값 (coop 블록수)] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop] [--spec=동시 시도 수] [--sweep] [--kgcmp=횟수]\n", argv[0]);
         return 2;
     }
     for (int i = 3; i < argc; i++) {
@@ -276,6 +336,7 @@ int main(int argc, char **argv) {
         }
         if (!strncmp(argv[i], "--spec=", 7) && parse_spec(argv[i] + 7, &g_spec)) { continue; }
         if (!strcmp(argv[i], "--sweep")) { sweep = true; continue; }
+        if (!strncmp(argv[i], "--kgcmp=", 8) && (kgcmp = atoi(argv[i] + 8)) > 1) { continue; }
         fprintf(stderr, "알 수 없는 옵션: %s\n", argv[i]);
         return 2;
     }
@@ -298,7 +359,7 @@ int main(int argc, char **argv) {
             if (g_nbf[op] > cap_f[op]) { g_nbf[op] = cap_f[op]; }
             if (use[IM_COOP]) { set_coop_blocks(op, g_nb[op], sm); }
         }
-        if (use[IM_COOP] && !sweep) {
+        if (use[IM_COOP] && !sweep && !kgcmp) {
             printf("coop 빌드:");
             for (int op = 0; op < NOP; op++) { printf("  %s %d블록 (%s)", OP_NAME[op], g_nb[op], g_r128[op] ? "레지스터 제한" : "제한 없음"); }
             printf("  Sign 동시 시도 %d개\n", g_spec);
@@ -310,6 +371,12 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&d_try, SG_SPEC_MAX * sizeof(sg_try))); CK(cudaMemset(d_try, 0, SG_SPEC_MAX * sizeof(sg_try)));
     CK(cudaMemset(d_kg, 0, sizeof(kgm_ws))); CK(cudaMemset(d_sg, 0, sizeof(sgm_ws))); CK(cudaMemset(d_vf, 0, sizeof(vfm_ws)));
 
+    if (kgcmp) {
+        if (!use[IM_COOP]) { return 1; }
+        const int bad = compare_keygen(&v, kgcmp, prop.multiProcessorCount);
+        if (bad) { printf("error: 정답 벡터와 불일치 총 %d건 (위 시간 신뢰 불가)\n", bad); }
+        return bad ? 1 : 0;
+    }
     if (sweep) {
         if (!use[IM_COOP]) { return 1; }
         const int bad = sweep_sign(&v, n[OP_SG], prop.multiProcessorCount);
