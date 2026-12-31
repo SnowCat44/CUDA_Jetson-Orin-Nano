@@ -345,6 +345,85 @@ static void proof_input(int op, const vec_set *v, int r) {
     upload(op, seed, msg, VC_MLEN, vec_sig(v, 0, r));
 }
 
+/* 키 k, 메시지 r 로 Sign 한 번 실행. 커널 시간 (us) 반환, 서명이 정답과 다르면 *bad 증가 */
+static double sign_once(const vec_set *v, int k, int r, bool lim, int nb, int tries, cudaEvent_t e0, cudaEvent_t e1, int *bad, int *rounds) {
+    static uint8_t sig[SIGB];
+    uint8_t msg[VC_MLEN];
+    int it = 0;
+    float ms = 0;
+    vc_message(msg, r);
+    CK(cudaMemcpy(d_sg->sk, vec_sk(v, k), SKB, cudaMemcpyHostToDevice));
+    upload(OP_SG, nullptr, msg, VC_MLEN, nullptr);
+    g_spec = tries;
+    CK(cudaEventRecord(e0, s0));
+    coop_run(OP_SG, lim, nb);
+    CK(cudaEventRecord(e1, s0));
+    CK(cudaEventSynchronize(e1));
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(sig, d_sg->sig, SIGB, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&it, &d_sg->iters, sizeof(int), cudaMemcpyDeviceToHost));
+    *bad += memcmp(sig, vec_sig(v, k, r), SIGB) != 0;
+    *rounds = (it + tries - 1) / tries;
+    CK(cudaEventElapsedTime(&ms, e0, e1));
+    return ms * 1000.0;
+}
+
+/* Sign 설정 비교. 설정마다 키 전부 × 메시지 전부를 laps 바퀴 측정. 정답 불일치 수 반환
+ *   연속: 한 설정으로 한 바퀴를 모두 돈 뒤 다음 설정 (바퀴마다 설정 순서를 뒤집음)
+ *   번갈아: 메시지마다 모든 설정을 한 번씩 (메시지마다 시작 설정을 바꿈) */
+static int sign_config(const vec_set *v, int laps) {
+    enum { NC = 10 };
+    static const int TRIES[NC / 2] = { 4, 5, 6, 7, 8 };
+    const int nin = v->nkey * v->nmsg, base = 2;              /* 기준: 16블록, 시도 6개 */
+    std::vector<double> seq[NC], alt[NC], lap[NC], rnd[NC];
+    int bad = 0, rounds = 0;
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    auto once = [&](int c, int x) {
+        const bool lim = c >= NC / 2;
+        return sign_once(v, x / v->nmsg, x % v->nmsg, lim, lim ? 32 : 16, TRIES[c % (NC / 2)], e0, e1, &bad, &rounds);
+    };
+    for (int l = 0; l < laps; l++) {
+        for (int q = 0; q < NC; q++) {
+            const int c = l % 2 ? NC - 1 - q : q;
+            for (int i = 0; i < WARMUP; i++) { once(c, i % nin); }
+            double s = 0;
+            for (int x = 0; x < nin; x++) {
+                const double us = once(c, x);
+                seq[c].push_back(us);
+                rnd[c].push_back(rounds);
+                s += us / nin;
+            }
+            lap[c].push_back(s);
+        }
+        for (int x = 0; x < nin; x++) {
+            for (int q = 0; q < NC; q++) {
+                const int c = (q + x + l) % NC;
+                alt[c].push_back(once(c, x));
+            }
+        }
+    }
+    printf("\ncoop Sign 설정 비교 (us), 키 %d개 x 메시지 %d개 x %d바퀴\n", v->nkey, v->nmsg, laps);
+    printf("  16블록 = 레지스터 제한 없음, 32블록 = 레지스터 제한\n");
+    printf("  seq: 같은 설정만 연속 실행   alt: 설정을 번갈아 실행\n");
+    printf("  diff: 같은 입력에서 16블록 try 6 과의 차이 (+- 는 95%% 신뢰구간)   laps: 연속 실행의 바퀴별 평균\n");
+    printf("%4s %4s %7s %9s %16s %9s %16s %9s   %s\n", "nb", "try", "rounds", "seq", "diff", "alt", "diff", "seq p95", "laps");
+    for (int c = 0; c < NC; c++) {
+        double ms, ma, mr, ci, d1, c1, d2, c2;
+        std::vector<double> a, b, s = seq[c];
+        for (size_t i = 0; i < seq[c].size(); i++) { a.push_back(seq[c][i] - seq[base][i]); b.push_back(alt[c][i] - alt[base][i]); }
+        mean_ci(seq[c], &ms, &ci); mean_ci(alt[c], &ma, &ci); mean_ci(rnd[c], &mr, &ci);
+        mean_ci(a, &d1, &c1); mean_ci(b, &d2, &c2);
+        std::sort(s.begin(), s.end());
+        printf("%4d %4d %7.2f %9.1f %+9.1f +-%4.1f %9.1f %+9.1f +-%4.1f %9.1f  ", c >= NC / 2 ? 32 : 16, TRIES[c % (NC / 2)], mr, ms, d1, c1, ma, d2, c2,
+               s[(size_t)(0.95 * (s.size() - 1))]);
+        for (double x : lap[c]) { printf(" %.1f", x); }
+        printf("\n");
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return bad;
+}
+
 #ifndef PHASE_TIMING
 /* 실험 1: 전체 시간. 레지스터만 바꾼 효과와 블록만 바꾼 효과를 나눠 측정 (세 설정을 번갈아 실행) */
 static int proof_total(const vec_set *v, int n) {
@@ -510,9 +589,9 @@ static int proof_timeline(const vec_set *v, int n, int sm) {
 int main(int argc, char **argv) {
     int n[NOP] = { 200, 1000, 1000 };
     bool use[NIM] = { true, true, true }, sweep = false;
-    int kgcmp = 0, proof = 0;
+    int kgcmp = 0, proof = 0, signcfg = 0;
     if (argc < 3 || strcmp(argv[1], "bench")) {
-        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=KG,SG,VF 또는 공통값 (coop 블록수)] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop] [--spec=동시 시도 수] [--sweep] [--kgcmp=횟수] [--proof=횟수]\n", argv[0]);
+        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=KG,SG,VF 또는 공통값 (coop 블록수)] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop] [--spec=동시 시도 수] [--sweep] [--kgcmp=횟수] [--proof=횟수] [--signcfg=바퀴]\n", argv[0]);
         return 2;
     }
     for (int i = 3; i < argc; i++) {
@@ -525,6 +604,7 @@ int main(int argc, char **argv) {
         }
         if (!strncmp(argv[i], "--spec=", 7) && parse_spec(argv[i] + 7, &g_spec)) { continue; }
         if (!strcmp(argv[i], "--sweep")) { sweep = true; continue; }
+        if (!strncmp(argv[i], "--signcfg=", 10) && (signcfg = atoi(argv[i] + 10)) > 0) { continue; }
         if (!strncmp(argv[i], "--proof=", 8) && (proof = atoi(argv[i] + 8)) > 1) { continue; }
         if (!strncmp(argv[i], "--kgcmp=", 8) && (kgcmp = atoi(argv[i] + 8)) > 1) { continue; }
         fprintf(stderr, "알 수 없는 옵션: %s\n", argv[i]);
@@ -549,7 +629,7 @@ int main(int argc, char **argv) {
             if (g_nbf[op] > cap_f[op]) { g_nbf[op] = cap_f[op]; }
             if (use[IM_COOP]) { set_coop_blocks(op, g_nb[op], sm); }
         }
-        if (use[IM_COOP] && !sweep && !kgcmp && !proof) {
+        if (use[IM_COOP] && !sweep && !kgcmp && !proof && !signcfg) {
             printf("coop 빌드:");
             for (int op = 0; op < NOP; op++) { printf("  %s %d블록 (%s)", OP_NAME[op], g_nb[op], g_r128[op] ? "레지스터 제한" : "제한 없음"); }
             printf("  Sign 동시 시도 %d개\n", g_spec);
@@ -561,6 +641,13 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&d_try, SG_SPEC_MAX * sizeof(sg_try))); CK(cudaMemset(d_try, 0, SG_SPEC_MAX * sizeof(sg_try)));
     CK(cudaMemset(d_kg, 0, sizeof(kgm_ws))); CK(cudaMemset(d_sg, 0, sizeof(sgm_ws))); CK(cudaMemset(d_vf, 0, sizeof(vfm_ws)));
 
+    if (signcfg) {
+        if (!use[IM_COOP]) { return 1; }
+        if (32 > prop.multiProcessorCount * max_blocks_per_sm(cp::r128::sign_kernel, TK_TPB)) { printf("32블록을 동시에 올릴 수 없음\n"); return 1; }
+        const int bad = sign_config(&v, signcfg);
+        if (bad) { printf("error: 정답 벡터와 불일치 총 %d건 (위 시간 신뢰 불가)\n", bad); }
+        return bad ? 1 : 0;
+    }
     if (proof) {
         if (!use[IM_COOP]) { return 1; }
 #ifndef PHASE_TIMING

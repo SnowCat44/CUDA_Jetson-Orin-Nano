@@ -1,6 +1,7 @@
 # ML-DSA-87 GPU: CDP / fused (Single Kernel) / coop (협력 커널 1개 + 25-lane SHAKE) 비교 (CUDA 12+)
 #   make bench      세 구현의 커널 평균 (MULTI 회, coop 블록 NB, fused 블록 NBF, 순서는 KeyGen,Sign,Verify)
 #   make spec       coop Sign 의 블록 수 × 동시 시도 수 조합별 비교 표
+#   make signcfg    coop Sign 의 블록 수 (16, 32) × 동시 시도 수 (4~8) 를 연속 실행과 번갈아 실행으로 비교 (SIGNCFG 바퀴)
 #   make proof      블록 수에 따른 속도 차이의 원인 실험 (전체 시간, 같은 일 늘리기, 구간별·블록별 시각)
 #   make kgcmp      KeyGen 의 시드 공유 / 중복 계산 / NTT 분리 방식 비교 (KGCMP 회씩 번갈아 측정)
 #   make phase      단계별 시간 측정 빌드로 실행 (단계 표 + 커널 평균, 기록 비용이 조금 더해짐)
@@ -15,6 +16,7 @@ SPEC ?= 6
 IMPL ?= cdp,fused,coop
 KGCMP ?= 1000
 PROOF ?= 500
+SIGNCFG ?= 3
 MULTI_PH ?= 50,200,200
 B = build/parallel
 NVCCFLAGS = -O2 -std=c++17 -rdc=true $(ARCH) -Isrc/primitives -Isrc/common -Isrc/single
@@ -27,7 +29,7 @@ R128_OBJ = $(R128:%=$(B)/r128/%.o)
 R128_PH = $(R128:%=$(B)/r128_phase/%.o)
 R128FLAGS = $(NVCCFLAGS) -maxrregcount=$(MAXREG) -DCOOP_R128
 REFSRC = $(wildcard reference/*.c)
-.PHONY: all bench spec kgcmp proof phase res clean logical-check
+.PHONY: all bench spec kgcmp proof signcfg phase res clean logical-check
 all: $(B)/mldsa87_gpu $(B)/make_vectors
 $(B)/mldsa87_gpu: bench/mldsa87_gpu.cu $(R128_OBJ) $(GPU_SRC) $(HDRS) Makefile | $(B)
 	$(NVCC) $(NVCCFLAGS) $(GPU_SRC) $< $(R128_OBJ) -lcudadevrt -o $@
@@ -60,6 +62,8 @@ kgcmp: $(B)/mldsa87_gpu $(B)/vectors.bin
 proof: $(B)/mldsa87_gpu $(B)/mldsa87_phase $(B)/vectors.bin
 	$(B)/mldsa87_gpu bench $(B)/vectors.bin --impl=coop --spec=$(SPEC) --proof=$(PROOF)
 	$(B)/mldsa87_phase bench $(B)/vectors.bin --impl=coop --spec=$(SPEC) --proof=$(PROOF)
+signcfg: $(B)/mldsa87_gpu $(B)/vectors.bin
+	$(B)/mldsa87_gpu bench $(B)/vectors.bin --impl=coop --signcfg=$(SIGNCFG)
 phase: $(B)/mldsa87_phase $(B)/vectors.bin
 	$(B)/mldsa87_phase bench $(B)/vectors.bin --multi=$(MULTI_PH) --nb=$(NB) --nbf=$(NBF) --impl=$(IMPL) --spec=$(SPEC)
 res: $(B)/mldsa87_gpu
