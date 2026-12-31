@@ -1,5 +1,6 @@
 #include <cooperative_groups.h>
 #include "compare.cuh"
+#include "seed_shared.cuh"
 #include "../common/ntt_coop.cuh"
 
 namespace cg = cooperative_groups;
@@ -8,34 +9,6 @@ namespace cp {
 #ifdef COOP_R128
 namespace r128 {
 #endif
-
-/**************************************************
- * 이름: seed_shared
- *
- * 설명: 시드 해시를 블록 0 만 계산해 전역메모리에 기록하고, grid.sync 뒤 모든 블록이 공유메모리로 복사
- *
- * 인수: - w: KeyGen 작업 공간 (rho·rhoprime·key 를 전달 공간으로 사용)
- *       - sm: 블록 공유메모리 (seed 쓰기)
- *       - grid: 그리드 동기화 객체
- **************************************************/
-static __device__ __forceinline__ void seed_shared(kgm_ws *w, tk::smem *sm, cg::grid_group &grid) {
-    const unsigned t = threadIdx.x;
-    if (blockIdx.x == 0) {
-        if (t < 32) { tk::w_kg_seed(w, sm); }
-        __syncthreads();
-        if (t < SEEDBYTES) {
-            w->rho[t] = sm->seed[t];
-            w->key[t] = sm->seed[SEEDBYTES + CRHBYTES + t];
-        }
-        if (t < CRHBYTES) { w->rhoprime[t] = sm->seed[SEEDBYTES + t]; }
-    }
-    grid.sync();
-    if (t < SEEDBYTES) {
-        sm->seed[t] = __ldcg(&w->rho[t]);
-        sm->seed[SEEDBYTES + CRHBYTES + t] = __ldcg(&w->key[t]);
-    }
-    if (t < CRHBYTES) { sm->seed[SEEDBYTES + t] = __ldcg(&w->rhoprime[t]); }
-}
 
 /**************************************************
  * 이름: expand_s_only
@@ -82,7 +55,7 @@ static __device__ __forceinline__ void ntt_s1(kgm_ws *w, unsigned l, tk::smem *s
  *
  * 인수: - w: KeyGen 작업 공간
  *       - sm: 블록 공유메모리
- *       - SHARE: 시드를 블록 0 이 계산해 공유할지 여부
+ *       - SHARE: 시드를 블록 0 이 계산해 공유할지 여부 (false 면 블록마다 중복 계산)
  *       - LATE: NTT(s1) 을 별도 구간으로 뺄지 여부
  **************************************************/
 template <bool SHARE, bool LATE>
@@ -92,15 +65,15 @@ static __device__ __forceinline__ void kg_body(kgm_ws *w, tk::smem *sm) {
     const unsigned gw = b * TK_WPB + warp, nw = nb * TK_WPB;
     tk::block_init(sm);
     if (SHARE) {
-        seed_shared(w, sm, grid);
-    } else if (t < 32) {
-        tk::w_kg_seed(w, sm);
-    }
-    __syncthreads();
-    if (b == 0 && t < SEEDBYTES) {
-        w->pk[t] = sm->seed[t];
-        w->sk[t] = sm->seed[t];
-        w->sk[SEEDBYTES + t] = sm->seed[SEEDBYTES + CRHBYTES + t];
+        kg_seed_shared(w, sm, grid);
+    } else {
+        if (t < 32) { tk::w_kg_seed(w, sm); }
+        __syncthreads();
+        if (b == 0 && t < SEEDBYTES) {
+            w->pk[t] = sm->seed[t];
+            w->sk[t] = sm->seed[t];
+            w->sk[SEEDBYTES + t] = sm->seed[SEEDBYTES + CRHBYTES + t];
+        }
     }
     for (unsigned i = gw; i < (unsigned)(K * L); i += nw) {
         const unsigned r = i / L, c = i % L;
@@ -121,20 +94,14 @@ static __device__ __forceinline__ void kg_body(kgm_ws *w, tk::smem *sm) {
     if (b == 0) { tk::b_kg_tr(w, sm); }
 }
 
-/* 시드만 공유 */
-__global__ void __launch_bounds__(TK_TPB) kg_share_kernel(kgm_ws *w) {
+/* 시드를 블록마다 중복 계산 (이전 방식) */
+__global__ void __launch_bounds__(TK_TPB) kg_dup_kernel(kgm_ws *w) {
     __shared__ tk::smem sm;
-    kg_body<true, false>(w, &sm);
+    kg_body<false, false>(w, &sm);
 }
 
-/* NTT(s1) 만 별도 구간 */
+/* NTT(s1) 을 별도 구간으로 분리 */
 __global__ void __launch_bounds__(TK_TPB) kg_late_kernel(kgm_ws *w) {
-    __shared__ tk::smem sm;
-    kg_body<false, true>(w, &sm);
-}
-
-/* 두 가지 모두 */
-__global__ void __launch_bounds__(TK_TPB) kg_both_kernel(kgm_ws *w) {
     __shared__ tk::smem sm;
     kg_body<true, true>(w, &sm);
 }

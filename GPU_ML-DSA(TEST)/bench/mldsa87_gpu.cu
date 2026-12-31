@@ -4,6 +4,8 @@
 #include "../src/fused/fused.cuh"
 #include "../src/coop/coop.cuh"
 #include "../src/coop/compare.cuh"
+#include "../src/coop/proof.cuh"
+#include "../src/common/phase.cuh"
 #include "../tests/verify_cases.h"
 #include "../tests/vectors.h"
 #include <cstdio>
@@ -261,21 +263,21 @@ static int sweep_sign(const vec_set *v, int n, int sm) {
     return bad;
 }
 
-/* KeyGen 네 방식을 한 번씩 돌아가며 n 회 측정 (회마다 시작 순서 변경). 정답 불일치 수 반환
+/* KeyGen 세 방식을 한 번씩 돌아가며 n 회 측정 (회마다 시작 순서 변경). 정답 불일치 수 반환
  * diff 는 같은 회차의 기준과의 차이 평균, +- 는 그 95% 신뢰구간 */
 static int compare_keygen(const vec_set *v, int n, int sm) {
     typedef void (*kg_fn)(kgm_ws *);
-    enum { NV = 4 };
-    static const char *NAME[NV] = { "current", "share_seed", "late_ntt", "both" };
-    static const kg_fn FREE[NV] = { cp::keygen_kernel, cp::kg_share_kernel, cp::kg_late_kernel, cp::kg_both_kernel };
-    static const kg_fn LIM[NV] = { cp::r128::keygen_kernel, cp::r128::kg_share_kernel, cp::r128::kg_late_kernel, cp::r128::kg_both_kernel };
+    enum { NV = 3 };
+    static const char *NAME[NV] = { "current", "dup_seed", "late_ntt" };
+    static const kg_fn FREE[NV] = { cp::keygen_kernel, cp::kg_dup_kernel, cp::kg_late_kernel };
+    static const kg_fn LIM[NV] = { cp::r128::keygen_kernel, cp::r128::kg_dup_kernel, cp::r128::kg_late_kernel };
     uint8_t seed[SEEDBYTES];
     cudaEvent_t e0, e1;
     int bad = 0;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     vec_seed(0, seed);
     printf("\nKeyGen 방식 비교 (us), 방식마다 n = %d\n", n);
-    printf("  current: 지금 방식   share_seed: 시드를 블록 0 이 계산해 공유\n  late_ntt: NTT(s1) 을 grid.sync 뒤로   both: 둘 다\n");
+    printf("  current: 시드를 블록 0 이 계산해 공유\n  dup_seed: 시드를 블록마다 중복 계산 (이전 방식)   late_ntt: NTT(s1) 을 grid.sync 뒤로\n");
     printf("%6s %-12s %10s %10s %10s %10s %8s\n", "nb", "variant", "avg", "median", "p95", "diff", "+-");
     for (int nb : { 32, 16 }) {
         const kg_fn *f = nb > sm * max_blocks_per_sm(FREE[0], TK_TPB) ? LIM : FREE;
@@ -318,12 +320,199 @@ static int compare_keygen(const vec_set *v, int n, int sm) {
     return bad;
 }
 
+/* coop 의 연산 op 를 빌드 (lim: 레지스터 제한) 와 블록 수를 지정해 실행 */
+static void coop_run(int op, bool lim, int nb) {
+    if (op == OP_KG)      { coop_launch(lim ? cp::r128::keygen_kernel : cp::keygen_kernel, nb, TK_TPB, d_kg); }
+    else if (op == OP_SG) { coop_launch(lim ? cp::r128::sign_kernel : cp::sign_kernel, nb, TK_TPB, d_sg, d_try, g_spec); }
+    else                  { coop_launch(lim ? cp::r128::verify_kernel : cp::verify_kernel, nb, TK_TPB, d_vf); }
+}
+
+/* 평균과 95% 신뢰구간 (+-) */
+static void mean_ci(const std::vector<double> &x, double *m, double *ci) {
+    double s = 0, s2 = 0;
+    const double n = (double)x.size();
+    for (double v : x) { s += v / n; }
+    for (double v : x) { s2 += (v - s) * (v - s); }
+    *m = s;
+    *ci = n > 1 ? 1.96 * sqrt(s2 / (n - 1) / n) : 0;
+}
+
+/* r 번째 메시지로 입력 준비 */
+static void proof_input(int op, const vec_set *v, int r) {
+    uint8_t seed[SEEDBYTES], msg[VC_MLEN];
+    vec_seed(0, seed);
+    vc_message(msg, r);
+    upload(op, seed, msg, VC_MLEN, vec_sig(v, 0, r));
+}
+
+#ifndef PHASE_TIMING
+/* 실험 1: 전체 시간. 레지스터만 바꾼 효과와 블록만 바꾼 효과를 나눠 측정 (세 설정을 번갈아 실행) */
+static int proof_total(const vec_set *v, int n) {
+    enum { NS = 3 };
+    static const bool LIM[NS] = { false, true, true };
+    static const int NBS[NS] = { 16, 16, 32 };
+    int bad = 0;
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    printf("\n[실험 1] 전체 시간 (us), n = %d, Sign 동시 시도 %d개\n", n, g_spec);
+    printf("  A = 16블록 제한 없음   B = 16블록 레지스터 제한   C = 32블록 레지스터 제한\n");
+    printf("  B-A = 레지스터만 바꾼 효과   C-B = 블록만 바꾼 효과   (+- 는 95%% 신뢰구간)\n");
+    printf("%-8s %8s %8s %8s %16s %16s %16s\n", "op", "A", "B", "C", "B-A", "C-B", "C-A");
+    for (int op = 0; op < NOP; op++) {
+        std::vector<double> us[NS], d1, d2, d3;
+        set_key(op, v);
+        for (int i = -WARMUP; i < n; i++) {
+            double cur[NS];
+            const int r = (i + WARMUP) % v->nmsg;
+            for (int q = 0; q < NS; q++) {
+                const int k = (q + i + WARMUP) % NS;
+                proof_input(op, v, r);
+                CK(cudaEventRecord(e0, s0));
+                coop_run(op, LIM[k], NBS[k]);
+                CK(cudaEventRecord(e1, s0));
+                CK(cudaEventSynchronize(e1));
+                CK(cudaGetLastError());
+                bad += !output_ok(op, v, r);
+                float ms = 0;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                cur[k] = ms * 1000.0;
+            }
+            if (i < 0) { continue; }
+            for (int k = 0; k < NS; k++) { us[k].push_back(cur[k]); }
+            d1.push_back(cur[1] - cur[0]); d2.push_back(cur[2] - cur[1]); d3.push_back(cur[2] - cur[0]);
+        }
+        double m[NS], c, a1, c1, a2, c2, a3, c3;
+        for (int k = 0; k < NS; k++) { mean_ci(us[k], &m[k], &c); }
+        mean_ci(d1, &a1, &c1); mean_ci(d2, &a2, &c2); mean_ci(d3, &a3, &c3);
+        printf("%-8s %8.1f %8.1f %8.1f %+9.1f +-%4.1f %+9.1f +-%4.1f %+9.1f +-%4.1f\n", OP_NAME[op], m[0], m[1], m[2], a1, c1, a2, c2, a3, c3);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return bad;
+}
+
+/* 실험 2: 블록마다 같은 양의 일을 시키고 블록 수만 늘림. (반복 REPS 회 시간 - 반복 0 회 시간) / REPS */
+static void proof_scale(const vec_set *v, int n, int sm) {
+    enum { NN = 4, REPS = 20 };
+    static const int NBS[NN] = { 8, 16, 24, 32 };
+    static const char *KIND[PF_N] = { "Sign A*y->w1", "Sign c*s2->Hint", "ExpandS x1", "ExpandA x4" };
+    static const int WARPS[PF_N] = { 4, 4, 1, 4 };
+    int *d_id, id[NN][TL_B];
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    CK(cudaMalloc(&d_id, TL_B * sizeof(int)));
+    /* 작업 공간 8칸을 실제 값으로 채움 */
+    const int spec = g_spec;
+    set_key(OP_SG, v); proof_input(OP_SG, v, 0);
+    g_spec = SG_SPEC_MAX; coop_run(OP_SG, false, 16); CK(cudaStreamSynchronize(s0)); g_spec = spec;
+    printf("\n[실험 2] 블록마다 같은 일을 1번 하는 시간 (us), 레지스터 제한 빌드, n = %d\n", n);
+    printf("  32/16 이 1.0 에 가까우면 16블록에서 빈자리가 있음, 2.0 에 가까우면 16블록에서 이미 꽉 참\n");
+    printf("%-18s %6s %8s %8s %8s %8s %8s %8s\n", "work", "warps", "nb=8", "nb=16", "nb=24", "nb=32", "16/8", "32/16");
+    for (int kind = 0; kind < PF_N; kind++) {
+        double t[NN];
+        std::vector<double> d[NN];
+        for (int i = -10; i < n; i++) {
+            for (int q = 0; q < NN; q++) {
+                const int k = (q + i + 12) % NN;
+                double us[2];
+                for (int h = 0; h < 2; h++) {
+                    CK(cudaEventRecord(e0, s0));
+                    coop_launch(cp::r128::proof_scale_kernel, NBS[k], TK_TPB, (const sgm_ws *)d_sg, d_try, kind, h ? (int)REPS : 0, d_id);
+                    CK(cudaEventRecord(e1, s0));
+                    CK(cudaEventSynchronize(e1));
+                    CK(cudaGetLastError());
+                    float ms = 0;
+                    CK(cudaEventElapsedTime(&ms, e0, e1));
+                    us[h] = ms * 1000.0;
+                }
+                if (i >= 0) { d[k].push_back((us[1] - us[0]) / REPS); }
+                if (i == n - 1 && kind == 0) { CK(cudaMemcpy(id[k], d_id, NBS[k] * sizeof(int), cudaMemcpyDeviceToHost)); }
+            }
+        }
+        double ci;
+        for (int k = 0; k < NN; k++) { mean_ci(d[k], &t[k], &ci); }
+        printf("%-18s %6d %8.2f %8.2f %8.2f %8.2f %8.2f %8.2f\n", KIND[kind], WARPS[kind], t[0], t[1], t[2], t[3], t[1] / t[0], t[3] / t[1]);
+    }
+    printf("  SM 하나에 올라간 블록 수 (SM %d개):", sm);
+    for (int k = 0; k < NN; k++) {
+        std::vector<int> c(256, 0);
+        for (int b = 0; b < NBS[k]; b++) { c[id[k][b] & 255]++; }
+        int used = 0, lo = 1 << 30, hi = 0;
+        for (int x : c) { if (x) { used++; lo = x < lo ? x : lo; hi = x > hi ? x : hi; } }
+        printf("  nb=%d: SM %d개에 %d~%d블록", NBS[k], used, lo, hi);
+    }
+    printf("\n");
+    cudaFree(d_id);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+}
+#else
+/* 실험 3·4: 구간별 시간과 가장 늦게 끝난 블록. 구간 시간 = 앞 구간의 마지막 블록이 끝난 때 ~ 이 구간의 마지막 블록이 끝난 때 */
+static int proof_timeline(const vec_set *v, int n, int sm) {
+    static const char *STAGE[NOP][TL_S] = {
+        { "", "H(seed)", "ExpandA + ExpandS->NTT", "A*s1 -> t1,t0", "H(pk)" },
+        { "", "ExpandA + H + NTT(sk)", "ExpandMask -> NTT(y)", "A*y -> w1Encode", "H(mu,w1) -> NTT(c)", "check (z,r0,ct0,hint)" },
+        { "", "init", "ExpandA + H + NTT", "A*z-c*t1 -> w1'", "H(mu,w1') compare" } };
+    static const int NBS[NOP][4] = { { 16, 28, 29, 32 }, { 16, 32, 0, 0 }, { 16, 30, 31, 32 } };
+    static unsigned long long tl[TL_S][TL_B];
+    int bad = 0;
+    printf("\n[실험 3·4] 구간별 시간과 가장 늦은 블록 (모두 레지스터 제한 빌드, n = %d, Sign 은 첫 번째 반복)\n", n);
+    printf("  time: 구간 시간 (us)   last: 가장 자주 마지막으로 끝난 블록 번호 (그 비율)\n");
+    printf("  2nd: 마지막 블록과 두 번째로 늦은 블록의 차이 (us)   busy: 구간 시간 중 블록이 일한 비율의 평균\n");
+    for (int op = 0; op < NOP; op++) {
+        set_key(op, v);
+        for (int q = 0; q < 4 && NBS[op][q]; q++) {
+            const int nb = NBS[op][q];
+            const int per = max_blocks_per_sm(cp::r128::keygen_kernel, TK_TPB);
+            if (nb > sm * per) { continue; }
+            std::vector<double> dur[TL_S], gap[TL_S], busy[TL_S];
+            std::vector<int> cnt[TL_S];
+            for (auto &c : cnt) { c.assign(TL_B, 0); }
+            for (int i = -WARMUP; i < n; i++) {
+                const int r = (i + WARMUP) % v->nmsg;
+                proof_input(op, v, r);
+                coop_run(op, true, nb);
+                CK(cudaStreamSynchronize(s0));
+                CK(cudaGetLastError());
+                bad += !output_ok(op, v, r);
+                if (i < 0) { continue; }
+                CK(cudaMemcpyFromSymbol(tl, g_tl, sizeof tl));
+                unsigned long long from = tl[0][0];
+                for (int b = 1; b < nb; b++) { from = tl[0][b] < from ? tl[0][b] : from; }
+                for (int s = 1; s < TL_S && STAGE[op][s]; s++) {
+                    int last = 0;
+                    unsigned long long second = 0;
+                    double w = 0;
+                    for (int b = 1; b < nb; b++) { if (tl[s][b] > tl[s][last]) { last = b; } }
+                    const unsigned long long end = tl[s][last];
+                    for (int b = 0; b < nb; b++) {
+                        if (b != last && tl[s][b] > second) { second = tl[s][b]; }
+                        w += end > from && tl[s][b] > from ? (double)(tl[s][b] - from) / (double)(end - from) / nb : 0;
+                    }
+                    dur[s].push_back((double)(end - from) / 1000.0);
+                    gap[s].push_back((double)(end - second) / 1000.0);
+                    busy[s].push_back(w);
+                    cnt[s][last]++;
+                    from = end;
+                }
+            }
+            printf("\n  %s %d블록\n    %-26s %9s %7s %14s %8s %7s\n", OP_NAME[op], nb, "stage", "time", "+-", "last", "2nd", "busy");
+            for (int s = 1; s < TL_S && STAGE[op][s]; s++) {
+                double m, ci, g, x, bz;
+                mean_ci(dur[s], &m, &ci); mean_ci(gap[s], &g, &x); mean_ci(busy[s], &bz, &x);
+                const int l = (int)(std::max_element(cnt[s].begin(), cnt[s].end()) - cnt[s].begin());
+                printf("    %-26s %9.1f %7.2f %7d (%3.0f%%) %8.1f %6.0f%%\n", STAGE[op][s], m, ci, l, 100.0 * cnt[s][l] / n, g, 100.0 * bz);
+            }
+        }
+    }
+    return bad;
+}
+#endif
+
 int main(int argc, char **argv) {
     int n[NOP] = { 200, 1000, 1000 };
     bool use[NIM] = { true, true, true }, sweep = false;
-    int kgcmp = 0;
+    int kgcmp = 0, proof = 0;
     if (argc < 3 || strcmp(argv[1], "bench")) {
-        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=KG,SG,VF 또는 공통값 (coop 블록수)] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop] [--spec=동시 시도 수] [--sweep] [--kgcmp=횟수]\n", argv[0]);
+        fprintf(stderr, "사용: %s bench <벡터파일> [--multi=KG,SG,VF] [--nb=KG,SG,VF 또는 공통값 (coop 블록수)] [--nbf=KG,SG,VF (fused 블록수)] [--impl=cdp,fused,coop] [--spec=동시 시도 수] [--sweep] [--kgcmp=횟수] [--proof=횟수]\n", argv[0]);
         return 2;
     }
     for (int i = 3; i < argc; i++) {
@@ -336,6 +525,7 @@ int main(int argc, char **argv) {
         }
         if (!strncmp(argv[i], "--spec=", 7) && parse_spec(argv[i] + 7, &g_spec)) { continue; }
         if (!strcmp(argv[i], "--sweep")) { sweep = true; continue; }
+        if (!strncmp(argv[i], "--proof=", 8) && (proof = atoi(argv[i] + 8)) > 1) { continue; }
         if (!strncmp(argv[i], "--kgcmp=", 8) && (kgcmp = atoi(argv[i] + 8)) > 1) { continue; }
         fprintf(stderr, "알 수 없는 옵션: %s\n", argv[i]);
         return 2;
@@ -359,7 +549,7 @@ int main(int argc, char **argv) {
             if (g_nbf[op] > cap_f[op]) { g_nbf[op] = cap_f[op]; }
             if (use[IM_COOP]) { set_coop_blocks(op, g_nb[op], sm); }
         }
-        if (use[IM_COOP] && !sweep && !kgcmp) {
+        if (use[IM_COOP] && !sweep && !kgcmp && !proof) {
             printf("coop 빌드:");
             for (int op = 0; op < NOP; op++) { printf("  %s %d블록 (%s)", OP_NAME[op], g_nb[op], g_r128[op] ? "레지스터 제한" : "제한 없음"); }
             printf("  Sign 동시 시도 %d개\n", g_spec);
@@ -371,6 +561,17 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&d_try, SG_SPEC_MAX * sizeof(sg_try))); CK(cudaMemset(d_try, 0, SG_SPEC_MAX * sizeof(sg_try)));
     CK(cudaMemset(d_kg, 0, sizeof(kgm_ws))); CK(cudaMemset(d_sg, 0, sizeof(sgm_ws))); CK(cudaMemset(d_vf, 0, sizeof(vfm_ws)));
 
+    if (proof) {
+        if (!use[IM_COOP]) { return 1; }
+#ifndef PHASE_TIMING
+        const int bad = proof_total(&v, proof);
+        proof_scale(&v, proof / 5 > 2 ? proof / 5 : 2, prop.multiProcessorCount);
+#else
+        const int bad = proof_timeline(&v, proof, prop.multiProcessorCount);
+#endif
+        if (bad) { printf("error: 정답 벡터와 불일치 총 %d건 (위 시간 신뢰 불가)\n", bad); }
+        return bad ? 1 : 0;
+    }
     if (kgcmp) {
         if (!use[IM_COOP]) { return 1; }
         const int bad = compare_keygen(&v, kgcmp, prop.multiProcessorCount);

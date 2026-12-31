@@ -1,4 +1,5 @@
 #include "coop.cuh"
+#include "seed_shared.cuh"
 #include "../common/phase.cuh"
 #include <cooperative_groups.h>
 
@@ -44,7 +45,7 @@ namespace r128 {
  * 이름: keygen_kernel
  *
  * 설명: KeyGen 협력 커널 <<<nb, 128>>>
- *       P1 블록마다 시드 확장 → ExpandA 56개 (warp 작업) ‖ ExpandS + η 패킹 + NTT(s1) 15개 (블록 작업)
+ *       P0 블록 0 이 시드 확장 → grid.sync 로 공유 → P1 ExpandA 56개 (warp 작업) ‖ ExpandS + η 패킹 + NTT(s1) 15개 (블록 작업)
  *       → grid.sync → P2 행 k 계산 (블록 작업 K개) → grid.sync → P3 블록 0 이 tr = H(pk)
  *
  * 인수: - w: KeyGen 작업 공간 (seed 입력, pk·sk 출력)
@@ -55,28 +56,26 @@ __global__ void __launch_bounds__(TK_TPB) keygen_kernel(kgm_ws *w) {
     const unsigned t = threadIdx.x, b = blockIdx.x, nb = gridDim.x, warp = t >> 5;
     const unsigned gw = b * TK_WPB + warp, nw = nb * TK_WPB;
     PH_BEGIN(PH_F_EXPAND);
+    TL_MARK(0);
     tk::block_init(&sm);
-    if (t < 32) { tk::w_kg_seed(w, &sm); }
-    __syncthreads();
-    if (b == 0 && t < SEEDBYTES) {
-        w->pk[t] = sm.seed[t];
-        w->sk[t] = sm.seed[t];
-        w->sk[SEEDBYTES + t] = sm.seed[SEEDBYTES + CRHBYTES + t];
-    }
+    kg_seed_shared(w, &sm, grid);
     FOR_WARP_TASKS(i, K * L) {
         const unsigned r = i / L, c = i % L;
         tk::w_poly_uniform(&w->mat[r].vec[c], sm.seed, (uint16_t)((r << 8) + c), &sm.st[warp], sm.buf[warp]);
     }
     __syncthreads();
     FOR_BLOCK_TASKS_REV(j, L + K) { tk::b_kg_expand_s(w, j, &sm); }
+    TL_MARK(2);
     grid.sync();
 
     PH_ENTER(PH_F_ROWS);
     FOR_BLOCK_TASKS(k, K) { tk::b_kg_row(w, k, &sm); }
+    TL_MARK(3);
     grid.sync();
 
     PH_ENTER(PH_F_TR);
     if (b == 0) { tk::b_kg_tr(w, &sm); }
+    TL_MARK(4);
     PH_ENTER(PH_END);
 }
 
@@ -100,6 +99,7 @@ __global__ void __launch_bounds__(TK_TPB) sign_kernel(sgm_ws *w, sg_try *tr, int
     const unsigned t = threadIdx.x, b = blockIdx.x, nb = gridDim.x, warp = t >> 5;
     const unsigned gw = b * TK_WPB + warp, nw = nb * TK_WPB, um = (unsigned)m;
     PH_BEGIN(PH_F_SGPREP);
+    TL_MARK(0);
     tk::block_init(&sm);
 
     FOR_WARP_TASKS(i, K * L + 1) {
@@ -112,6 +112,7 @@ __global__ void __launch_bounds__(TK_TPB) sign_kernel(sgm_ws *w, sg_try *tr, int
     }
     __syncthreads();
     FOR_BLOCK_TASKS_REV(tau, L + 2 * K) { tk::b_sg_unpack_ntt(w, tau, &sm); }
+    TL_MARK(1);
     grid.sync();
 
     unsigned win = 0;
@@ -124,12 +125,15 @@ __global__ void __launch_bounds__(TK_TPB) sign_kernel(sgm_ws *w, sg_try *tr, int
         }
         PH_ENTER(PH_F_Y);
         tk::b_sg_y_ntt(w, tr, b, nb, um * L, (unsigned)round * um, &sm);
+        if (round == 0) { TL_MARK(2); }
         grid.sync();
         PH_ENTER(PH_F_SGROWS);
         FOR_BLOCK_TASKS(j, um * K) { tk::b_sg_row(w, &tr[j / K], j % K, &sm); }
+        if (round == 0) { TL_MARK(3); }
         grid.sync();
         PH_ENTER(PH_F_CHAL);
         FOR_BLOCK_TASKS(j, um) { tk::b_sg_challenge(w, &tr[j], &sm); }
+        if (round == 0) { TL_MARK(4); }
         grid.sync();
         PH_ENTER(PH_F_CHECK);
         FOR_BLOCK_TASKS(j, um * (L + K)) {                 /* 모든 시도의 z 검사부터. 두 번째 작업부터는 이미 탈락한 시도 생략 */
@@ -137,6 +141,7 @@ __global__ void __launch_bounds__(TK_TPB) sign_kernel(sgm_ws *w, sg_try *tr, int
             if (j >= nb && tk::b_sg_failed(q, par, &sm)) { continue; }
             tk::b_sg_check(w, q, j / um, par, &sm);
         }
+        if (round == 0) { TL_MARK(5); }
         grid.sync();
         for (win = 0; win < um && !tk::b_sg_accept(&tr[win], par); ++win) { }
         if (win < um) { break; }
@@ -165,11 +170,13 @@ __global__ void __launch_bounds__(TK_TPB) verify_kernel(vfm_ws *w) {
     const unsigned t = threadIdx.x, b = blockIdx.x, nb = gridDim.x, warp = t >> 5;
     const unsigned gw = b * TK_WPB + warp, nw = nb * TK_WPB;
     PH_BEGIN(PH_F_INIT);
+    TL_MARK(0);
     tk::block_init(&sm);
     if (b == 0 && t == 0) {
         w->bad = 0;
         w->result = -1;
     }
+    TL_MARK(1);
     grid.sync();
 
     PH_ENTER(PH_F_VFPREP);
@@ -189,14 +196,17 @@ __global__ void __launch_bounds__(TK_TPB) verify_kernel(vfm_ws *w) {
         else if (j < (unsigned)(L + K)) { tk::b_vf_t1_ntt(w, j - L, &sm); }
         else { tk::b_vf_c_ntt(w, &sm); }
     }
+    TL_MARK(2);
     grid.sync();
 
     PH_ENTER(PH_F_VFROWS);
     FOR_BLOCK_TASKS(k, K) { tk::b_vf_row(w, k, &sm); }
+    TL_MARK(3);
     grid.sync();
 
     PH_ENTER(PH_F_VFCMP);
     if (b == 0) { tk::b_vf_final(w, &sm); }
+    TL_MARK(4);
     PH_ENTER(PH_END);
 }
 #ifdef COOP_R128

@@ -166,7 +166,7 @@ __device__ void w_challenge(int32_t *c, const uint8_t *ctilde, wk::state *st, ui
  * 이름: w_kg_seed
  *
  * 설명: KeyGen 시드 확장. SHAKE256(seed ‖ K ‖ L) 128바이트 (ρ ‖ ρ' ‖ K) 를 블록 공유메모리 sm->seed 에 기록
- *       블록마다 warp 0 이 직접 계산 (블록 간 동기화 대신 중복 계산)
+ *       warp 하나가 계산. 블록 0 만 호출해 공유 (src/coop/seed_shared.cuh)
  *
  * 인수: - w: KeyGen 작업 공간 (seed 읽기)
  *       - sm: 블록 공유메모리 (st[0], seed 사용)

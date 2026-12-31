@@ -49,4 +49,18 @@ __device__ void ph_enter(int slot) {
     const int prev = atomicExch(&g_ph_prev, slot);
     atomicAdd(&g_ph[prev], t - last);
 }
+
+__device__ unsigned long long g_tl[TL_S][TL_B];    /* 블록별 시각 (ns) */
+
+/**************************************************
+ * 이름: tl_mark
+ *
+ * 설명: 블록의 모든 스레드가 도착한 시각을 칸 s 에 기록. 블록 전체가 함께 호출
+ *
+ * 인수: - s: 칸 번호 0..TL_S−1
+ **************************************************/
+__device__ void tl_mark(int s) {
+    __syncthreads();
+    if (threadIdx.x == 0) { g_tl[s][blockIdx.x] = ph_now(); }
+}
 #endif

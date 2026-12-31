@@ -25,15 +25,23 @@ enum ph_slot {
     PH_N
 };
 
+/* 블록별 시각 기록: 칸 0 = 커널 시작, 칸 s = s번째 구간의 일을 끝낸 시각 (Sign 반복은 첫 번째만) */
+#define TL_S 8
+#define TL_B 64
+
 #ifdef PHASE_TIMING
 extern __device__ unsigned long long g_ph[PH_N];
 __device__ void ph_begin(int slot);
 __device__ void ph_enter(int slot);
+extern __device__ unsigned long long g_tl[TL_S][TL_B];
+__device__ void tl_mark(int s);
 #define PH_BEGIN(slot) ph_begin(slot)
 #define PH_ENTER(slot) ph_enter(slot)
+#define TL_MARK(s) tl_mark(s)
 #else
 #define PH_BEGIN(slot) ((void)0)
 #define PH_ENTER(slot) ((void)0)
+#define TL_MARK(s) ((void)0)
 #endif
 
 #endif
